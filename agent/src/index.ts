@@ -8,6 +8,7 @@
  */
 import { handleMcp } from "./mcp";
 import { handleOAuth, unauthorized, withCors, CORS } from "./oauth";
+import { owner, registry, digest } from "./grants";
 import { tokensMatch } from "./bearer";
 import { resolveZone } from "./tz";
 import type { AgentEnv } from "./env";
@@ -44,19 +45,28 @@ export default {
       return new Response(null, { status: 204, headers: CORS });
     }
 
-    if (url.pathname !== "/mcp" && url.pathname !== "/admin/index") {
-      return new Response(JSON.stringify({ error: "not found" }), {
-        status: 404,
-        headers: { "content-type": "application/json" },
-      });
+    if (!["/mcp","/admin/index","/admin/grants"].includes(url.pathname)) return Response.json({error:"not found"},{status:404});
+    const presented = request.headers.get("authorization")?.match(/^Bearer ([^ ]+)$/)?.[1] ?? "";
+    const key = owner(env);
+    const isolated = env.MCP_OWNER_TOKEN !== undefined;
+    if (!key || !presented) return unauthorized(request);
+    if (isolated && url.pathname === "/admin/grants") {
+      if (!tokensMatch(presented,key)) return unauthorized(request);
+      const db=await registry(env,url.origin);
+      const id=url.searchParams.get("id");
+      const headers={"cache-control":"no-store"};
+      if(request.method==="GET") return Response.json(await db.grant({op:"list"}),{headers});
+      if(request.method==="DELETE" && id) return Response.json(await db.grant({op:"revoke",id}),{headers});
+      return new Response(null,{status:405});
     }
-
-    // Before anything is parsed. "None" is never acceptable on this endpoint — it fronts a
-    // process holding the vault's master key.
-    const header = request.headers.get("authorization") ?? "";
-    const presented = header.startsWith("Bearer ") ? header.slice("Bearer ".length) : "";
-    if (env.MCP_BEARER === undefined || env.MCP_BEARER === "") return unauthorized(request);
-    if (presented === "" || !tokensMatch(presented, env.MCP_BEARER)) return unauthorized(request);
+    if (url.pathname !== "/mcp" && url.pathname !== "/admin/index") {
+      return Response.json({error:"not found"},{status:404});
+    }
+    if (isolated && url.pathname === "/mcp") {
+      if (!/^[a-f0-9]{64}$/.test(presented)) return unauthorized(request);
+      const db=await registry(env,url.origin);
+      if (!await db.grant({op:"check",access:await digest(presented)})) return unauthorized(request);
+    } else if (!tokensMatch(presented,key)) return unauthorized(request);
 
     // One instance, so the decrypted path map is shared across a burst and writes serialise.
     const state = env.AGENT.getByName("default");

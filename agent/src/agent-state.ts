@@ -1,3 +1,4 @@
+import { grants, type Action } from "./grants";
 /**
  * The agent's single stateful point.
  *
@@ -41,6 +42,9 @@ export const WRITE_DEBOUNCE_MS = 2000;
 export const INSTRUCTIONS_NOTE = "AGENTS.md";
 
 export class AgentState extends DurableObject<AgentEnv> {
+  async grant(action: Action) {
+    return grants(this.ctx.storage,action,Math.floor(Date.now()/1000));
+  }
   #view: VaultView | null = null;
   #writer: VaultWriter | null = null;
   #pending: WriteOp[] = [];

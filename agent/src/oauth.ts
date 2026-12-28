@@ -1,28 +1,6 @@
-/**
- * OAuth 2.1, in front of the same static bearer.
- *
- * **Why this exists at all.** The credential this server actually checks is one header:
- * `Authorization: Bearer <64 hex>`. Codex and Claude Code can send it. ChatGPT cannot — its
- * developer-mode app form offers OAuth, No Authentication and Mixed, and has no field for a
- * custom header — and neither can a Claude account without the gated request-headers beta. So
- * the choice was between an OAuth front door and putting the secret in the URL path.
- *
- * What this is: the discovery, registration, authorize and token endpoints those clients
- * expect, ending in a handoff of **the same bearer** as the access token. `/mcp` is untouched
- * and still validates exactly one thing, so there is no second authentication path to keep
- * correct — a client that can send the header still may, and gets the identical result.
- *
- * **The gate is the token itself.** `/authorize` renders a consent screen that asks for it and
- * compares in constant time. This is the one decision not to relax: every naive shim of this
- * shape auto-approves `/authorize`, which converts a bearer-protected server into an open one
- * for anyone who learns the hostname. Nothing here is a user database; the secret is the whole
- * of the authorization.
- *
- * State: none. Authorization codes are HMAC-signed with a key derived from the bearer and
- * expire in five minutes, so no KV or DO row is needed to issue or verify one. A code is
- * therefore replayable within its window by whoever holds it — which is why PKCE S256 is
- * *required* rather than merely supported: the code alone is useless without the verifier.
- */
+// Legacy deployments exchange a shared bearer. With MCP_OWNER_TOKEN, consent
+// issues single-use codes and each client receives its own revocable grant.
+import { TTL, owner, registry, randomToken, digest } from "./grants";
 import type { AgentEnv } from "./env";
 import { tokensMatch } from "./bearer";
 import { readBounded } from "./mcp";
@@ -144,13 +122,13 @@ function displayableClientName(value: unknown): string | null {
  * consent page; a hand-made `client_id` (or one from before a `--rotate-bearer`) shows none.
  * The name is still the client's own choice, which is why the page says so.
  */
-async function issueClientId(bearer: string, clientName: string | null): Promise<string> {
+async function issueClientId(bearer: string, clientName: string | null, callbacks?: string[]): Promise<string> {
   const nonce = b64url(crypto.getRandomValues(new Uint8Array(12)));
-  const body = b64url(encoder.encode(JSON.stringify(clientName === null ? { r: nonce } : { r: nonce, n: clientName })));
+  const body = b64url(encoder.encode(JSON.stringify({r:nonce,n:clientName ?? undefined,callbacks})));
   return `mcp-${body}.${await signClient(bearer, body)}`;
 }
 
-async function registeredClientName(bearer: string, clientId: string | null): Promise<string | null> {
+async function registration(bearer: string, clientId: string | null, redirect?: string) {
   if (clientId === null || !clientId.startsWith("mcp-")) return null;
   const rest = clientId.slice("mcp-".length);
   const dot = rest.indexOf(".");
@@ -160,7 +138,9 @@ async function registeredClientName(bearer: string, clientId: string | null): Pr
   try {
     const parsed: unknown = JSON.parse(new TextDecoder().decode(b64urlDecode(body)));
     if (parsed === null || typeof parsed !== "object") return null;
-    return displayableClientName((parsed as { n?: unknown }).n);
+    const data=parsed as {n?:unknown;callbacks?:unknown};
+    if (redirect && (!Array.isArray(data.callbacks) || !data.callbacks.includes(redirect))) return null;
+    return {name:displayableClientName(data.n)};
   } catch {
     return null;
   }
@@ -247,6 +227,9 @@ export function redirectAllowed(uri: string): boolean {
 }
 
 interface CodePayload {
+  client?: string;
+  issuer?: string;
+  nonce?: string;
   /** `code_challenge`, S256. */
   cc: string;
   /** `redirect_uri`, re-checked at the token endpoint. */
@@ -277,7 +260,7 @@ async function readCode(bearer: string, code: string): Promise<CodePayload | nul
   const { cc, ru, exp } = parsed as Partial<CodePayload>;
   if (typeof cc !== "string" || typeof ru !== "string" || typeof exp !== "number") return null;
   if (exp < Math.floor(Date.now() / 1000)) return null;
-  return { cc, ru, exp };
+  return parsed as CodePayload;
 }
 
 const HTML_ESCAPES: Record<string, string> = {
@@ -335,13 +318,13 @@ function consentPage(
  .err{color:#b00020}
 </style>
 <h1>Authorize this connector</h1>
-<p>Paste the connector token to allow this client access.</p>
+<p>Enter the owner token to approve this connection. A writable connector permits edits and deletions.</p>
 <p>Access will be sent to <strong class="destination">${escapeHtml(destination.host)}</strong>. Continue only if you started this connection there yourself.</p>
 ${client}
 ${error === undefined ? "" : `<p class="err">${escapeHtml(error)}</p>`}
 <form method="POST">
   ${hidden}
-  <input type="password" name="token" autocomplete="off" autofocus placeholder="64 hex characters">
+  <input type="password" name="token" autocomplete="off" autofocus placeholder="Owner token">
   <button type="submit" name="decision" value="allow">Authorize</button>
   <button type="submit" name="decision" value="deny">Deny</button>
 </form>`,
@@ -372,7 +355,8 @@ export async function handleOAuth(request: Request, env: AgentEnv): Promise<Resp
   // A bearer that is absent or empty means the deployment is misconfigured. `/mcp` already
   // refuses everything in that state, and a flow ending in a token nobody can use would be
   // worse than a plain refusal.
-  const bearer = env.MCP_BEARER;
+  const bearer = owner(env);
+  const isolated=env.MCP_OWNER_TOKEN !== undefined;
   if (bearer === undefined || bearer === "") {
     return oauthError("server_error", "this deployment has no connector token", 503);
   }
@@ -415,7 +399,7 @@ export async function handleOAuth(request: Request, env: AgentEnv): Promise<Resp
       // to another authorization server can tell whose code it was handed.
       authorization_response_iss_parameter_supported: true,
       // `offline_access` is advertised so a client asks for a refresh token. Without one it
-      // treats the connection as expiring and drops it, though this token never expires.
+      // treats the connection as expiring and drops it, when the access token expires.
       scopes_supported: ["mcp", "offline_access"],
     });
   }
@@ -439,7 +423,7 @@ export async function handleOAuth(request: Request, env: AgentEnv): Promise<Resp
     if (rejected.length > 0) return oauthError("invalid_redirect_uri", rejected.join(", "));
     return json(
       {
-        client_id: await issueClientId(bearer, clientName),
+        client_id: await issueClientId(bearer, clientName, isolated ? uris : undefined),
         client_id_issued_at: Math.floor(Date.now() / 1000),
         ...(clientName === null ? {} : { client_name: clientName }),
         redirect_uris: uris,
@@ -489,9 +473,14 @@ export async function handleOAuth(request: Request, env: AgentEnv): Promise<Resp
       });
     };
 
+    const client=params.get("client_id") ?? "";
+    const reg=await registration(bearer,client,isolated ? redirectUri : undefined);
+    if(isolated && (!reg || params.get("response_type")!=="code" || (params.has("resource") && params.get("resource")!==base+"/mcp"))) {
+      return oauthError("invalid_request","Register the client and its exact callback first");
+    }
     const destination = {
       host: new URL(redirectUri).host,
-      clientName: await registeredClientName(bearer, params.get("client_id")),
+      clientName: reg?.name ?? null,
     };
     if (request.method === "GET") return consentPage(params, destination);
 
@@ -506,6 +495,7 @@ export async function handleOAuth(request: Request, env: AgentEnv): Promise<Resp
     }
 
     const code = await issueCode(bearer, {
+      ...(isolated ? {nonce:randomToken(),client,issuer:base}:{}),
       cc: challenge,
       ru: redirectUri,
       exp: Math.floor(Date.now() / 1000) + CODE_TTL_SECONDS,
@@ -520,7 +510,23 @@ export async function handleOAuth(request: Request, env: AgentEnv): Promise<Resp
     const form = new URLSearchParams(body);
     const grant = form.get("grant_type");
 
+    const client=form.get("client_id") ?? "";
+    if(isolated && (!client || (form.has("resource") && form.get("resource")!==base+"/mcp"))) {
+      return oauthError("invalid_request","Expected client and matching resource");
+    }
+    const issue=async (payload?: CodePayload)=>{
+      const access=randomToken(),refresh=randomToken();
+      const db=await registry(env,base);
+      const pair={access:await digest(access),refresh:await digest(refresh),client:await digest(client)};
+      const ok=payload
+        ? await db.grant({...pair,op:"issue",code:await digest(form.get("code") ?? ""),expiry:payload.exp,host:new URL(payload.ru).host})
+        : await db.grant({...pair,op:"rotate",previous:await digest(form.get("refresh_token") ?? "")});
+      if(ok!==true) return oauthError("invalid_grant","Invalid or expired grant");
+      return json({access_token:access,refresh_token:refresh,token_type:"Bearer",expires_in:TTL,scope:"mcp offline_access"},
+        200,{"cache-control":"no-store",pragma:"no-cache"});
+    };
     if (grant === "refresh_token") {
+      if(isolated) return issue();
       // The refresh token *is* the bearer, so refreshing is a no-op that keeps a client which
       // insists on expiry from dropping the connection.
       if (!tokensMatch(form.get("refresh_token") ?? "", bearer)) {
@@ -546,6 +552,10 @@ export async function handleOAuth(request: Request, env: AgentEnv): Promise<Resp
     const verifier = form.get("code_verifier") ?? "";
     if (!PKCE_SYNTAX.test(verifier) || !tokensMatch(await s256(verifier), payload.cc)) {
       return oauthError("invalid_grant", "code_verifier does not match the code_challenge");
+    }
+    if(isolated){
+      if(!payload.nonce || payload.client!==client || payload.issuer!==base) return oauthError("invalid_grant","Grant mismatch");
+      return issue(payload);
     }
     return tokenResponse(bearer);
   }

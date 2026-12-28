@@ -21,6 +21,8 @@ export interface AgentEnv {
   SYNC_WRITE_TOKEN?: string;
   /** Bearer the MCP client must present. Long, random, compared in constant time. */
   MCP_BEARER: string;
+  MCP_OWNER_TOKEN?: string;
+  MCP_REQUIRE_GRANTS?: string;
   /** Device name stamped on the agent's snapshots, so history shows who wrote them. */
   AGENT_DEVICE?: string;
   /**
