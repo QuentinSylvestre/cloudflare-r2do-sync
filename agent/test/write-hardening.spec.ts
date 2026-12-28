@@ -373,3 +373,38 @@ describe("sealed writes", () => {
     expect(await callTool("read", { path }, ctx)).toMatch(/capture\n.*later/);
   });
 });
+
+describe("instruction files", () => {
+  for (const path of ["AGENTS.md", "Lab/aGeNtS.MD"]) {
+    it("protects " + path + " from destructive or unversioned changes", async () => {
+      const body = "# Rules\nKeep examples.";
+      const { ctx, vault, view } = await build({ [path]: body, "note.md": "regular" });
+      const head = vault.head;
+      const files = (await view.snapshot()).files;
+      const rev = await fileRevision(path, files[path]);
+      const target = { path, expected_revision: rev };
+      const edit = { ...target, old_text: "Keep", new_text: "Retain" };
+      for (const [name, args] of [
+        ["append", { path, text: "extra" }],
+        ["write", { ...target, content: "overwrite" }],
+        ["write", { path: path.toUpperCase(), content: "alias" }],
+        ["edit", { path, old_text: "Keep", new_text: "Change" }],
+        ["edit", { ...edit, replace_all: true }],
+        ["edit", { ...edit, old_text: body }],
+        ["delete", target],
+        ["move", { from: path, to: "old.md", expected_revision: rev }],
+        ["move", { from: "note.md", to: "New/agents.md", expected_revision: await fileRevision("note.md", files["note.md"]) }],
+      ] as const) await expect(callTool(name, args, ctx)).rejects.toThrow(/AGENTS.md/);
+      expect(vault.head).toBe(head);
+      await callTool("edit", edit, ctx);
+      await expect(callTool("edit", { ...edit, old_text: "Retain" }, ctx)).rejects.toThrow(/Revision conflict/);
+    });
+  }
+  it("allows creation and preserves ordinary note behavior", async () => {
+    const { ctx } = await build({ "note.md": "regular" });
+    await callTool("write", { path: "AGENTS.md", content: "Rule" }, ctx);
+    await expect(callTool("write", { path: "AGENTS.md", content: "another" }, ctx)).rejects.toThrow();
+    await callTool("edit", { path: "note.md", old_text: "regular", new_text: "ordinary" }, ctx);
+    await callTool("append", { path: "Agents.md.backup", text: "ok" }, ctx);
+  });
+});

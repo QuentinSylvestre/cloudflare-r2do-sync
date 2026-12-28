@@ -30,3 +30,16 @@ With individual OAuth grants, a direct path or a sensitive folder named in the f
 uncached view. Nested sensitive folders require their own explicit path.
 Legacy shared-bearer clients retain the exclusion. Client instructions govern permission for these calls. Any authorized client
 can name a path. Sync and deployment exclusions still apply.
+
+## Instruction edits
+
+The MCP writer protects AGENTS.md at any depth, including case variants.
+Use write to create a new file and edit with the latest expected_revision
+for a single targeted change. Append, replace_all, overwrite, move and delete
+are blocked. Human edits in Obsidian still use the normal sync path.
+Previous versions are recoverable through the sync client's file history
+while the corresponding snapshots are retained.
+
+An explicit user request authorizes that change. Otherwise the agent must
+show the wording and get approval. The server enforces revision and operation
+checks. It cannot verify the conversation or judge the meaning of an edit.

@@ -69,7 +69,8 @@ export interface McpHandlers {
 
 /** What every client is told, before anything the vault has to say. */
 export const STATIC_INSTRUCTIONS =
-  "Notes from an Obsidian vault, end-to-end encrypted. Some tools: `recent`, `list`, `search`, `read`. Case-sensitive. `delete` and `move` act on single files only. Folders derived by paths.";
+  "Notes from an Obsidian vault, end-to-end encrypted. Some tools: `recent`, `list`, `search`, `read`. Case-sensitive. `delete` and `move` act on single files only. Folders derived by paths." +
+  " For AGENTS.md at any depth, an explicit user request authorizes that change. Otherwise present the proposed wording and wait for approval. Never ask twice. Read the current file and use a targeted edit with expected_revision.";
 
 /**
  * The preamble, with the vault's clock named.

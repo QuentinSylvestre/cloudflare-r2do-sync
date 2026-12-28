@@ -43,6 +43,19 @@ export function opPaths(op: WriteOp): readonly string[] {
   return op.kind === "move" ? [op.from, op.to] : [op.path];
 }
 
+function instructionFile(path: string): boolean {
+  return path.split("/").at(-1)?.toLowerCase() === "agents.md";
+}
+
+// Conversation approval is a client responsibility. Enforce the parts the
+// server can verify, including both endpoints of a rename, before any upload.
+function checkInstructions(op: WriteOp): void {
+  if (!opPaths(op).some(instructionFile)) return;
+  if (op.kind === "write" && op.expectedRevision === undefined && op.content.trim()) return;
+  if (op.kind === "edit" && op.expectedRevision && !op.replaceAll) return;
+  throw new VaultError("AGENTS.md is protected. Create only if absent, or use a single targeted edit with expected_revision.");
+}
+
 export interface WriteResult {
   head: string;
   summary: string;
@@ -253,6 +266,7 @@ export class VaultWriter {
    * either still matches, or fails loudly instead of clobbering.
    */
   async #apply(ops: readonly WriteOp[]): Promise<WriteOutcome> {
+    for (const op of ops) checkInstructions(op);
     for (const path of ops.flatMap(opPaths)) {
       const refusal = refuseWrite(path, this.#configDir);
       if (refusal !== null) throw new VaultError(refusal);
@@ -394,6 +408,13 @@ export class VaultWriter {
       return `moved ${op.from} to ${op.to}`;
     }
 
+    if (op.kind === "write" && instructionFile(op.path)) {
+      const key = op.path.normalize("NFC").toLowerCase();
+      if (Object.keys(files).some(p => p.normalize("NFC").toLowerCase() === key)) {
+        throw new VaultError("AGENTS.md already exists. Use edit with expected_revision.");
+      }
+    }
+
     // Inside the CAS loop so every retry checks the same caller-supplied condition.
     // A carried but invisible file must never be mistaken for a free path.
     if (op.kind === "write" && op.expectedRevision === undefined && Object.hasOwn(files, op.path)) {
@@ -491,8 +512,15 @@ export class VaultWriter {
       }
     }
 
+    if (instructionFile(op.path)) {
+      if (!text.trim() || text.includes("\0")) throw new VaultError("AGENTS.md must contain readable instructions.");
+      if (op.kind === "edit" && current?.trim() && op.oldText.trim() === current.trim()
+          && !text.includes(current.trim())) {
+        throw new VaultError("Use a targeted edit instead of replacing all of AGENTS.md.");
+      }
+    }
     const bytes = new TextEncoder().encode(bom + text);
-    if (op.kind === "write" && bytes.length > MAX_READ_BYTES) {
+    if ((op.kind === "write" || instructionFile(op.path)) && bytes.length > MAX_READ_BYTES) {
       throw new VaultError("Content exceeds the connector's read limit.");
     }
     const h = await sha256Hex(bytes);

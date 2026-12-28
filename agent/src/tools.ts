@@ -104,6 +104,11 @@ const WRITES = (destructive: boolean): ToolAnnotations => ({
 const AGENT_NOTE_POINTER =
   " Read `AGENTS.md` first.";
 
+const INSTRUCTION_POLICY =
+  " For AGENTS.md, a direct user request counts as approval. Otherwise show the wording and wait for approval." +
+  " Use write only for a new file. For changes use edit with one match and expected_revision." +
+  AGENT_NOTE_POINTER;
+
 /**
  * Ordered by how often a tool is reached for, and every contract inside 80 characters.
  *
@@ -240,7 +245,7 @@ export const TOOLS: ToolDescriptor[] = [
     title: "Append to a note",
     description:
       "Add to a note, creating it if missing." +
-      AGENT_NOTE_POINTER,
+      INSTRUCTION_POLICY,
     inputSchema: {
       type: "object",
       properties: {
@@ -257,7 +262,7 @@ export const TOOLS: ToolDescriptor[] = [
     title: "Edit a note",
     description:
       "Replace one string in a note; fails unless it appears exactly once. Include enough context to make the match unique, or pass replace_all." +
-      AGENT_NOTE_POINTER,
+      INSTRUCTION_POLICY,
     inputSchema: {
       type: "object",
       properties: {
@@ -281,7 +286,7 @@ export const TOOLS: ToolDescriptor[] = [
     title: "Create or replace a note",
     description:
       "Create only by default. Replacing requires expected_revision from read." +
-      AGENT_NOTE_POINTER,
+      INSTRUCTION_POLICY,
     inputSchema: {
       type: "object",
       properties: {
@@ -299,7 +304,7 @@ export const TOOLS: ToolDescriptor[] = [
     title: "Move or rename a note",
     description:
       "Move requires expected_revision from read or stat. Cannot overwrite." +
-      AGENT_NOTE_POINTER,
+      INSTRUCTION_POLICY,
     inputSchema: {
       type: "object",
       properties: {
@@ -319,7 +324,7 @@ export const TOOLS: ToolDescriptor[] = [
     title: "Delete a note",
     description:
       "Delete a file. Requires expected_revision from read or stat." +
-      AGENT_NOTE_POINTER,
+      INSTRUCTION_POLICY,
     inputSchema: {
       type: "object",
       properties: {
