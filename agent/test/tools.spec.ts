@@ -13,7 +13,7 @@ import {
 } from "../src/search";
 import { env, runInDurableObject } from "cloudflare:test";
 import type { AgentState } from "../src/agent-state";
-import { VaultWriter, refuseWrite } from "../src/write";
+import { fileRevision, VaultWriter, refuseWrite } from "../src/write";
 import { fakeVault, policyDoc, seed, testCrypto } from "./helpers";
 import { manifestAad } from "../../plugin/src/crypto";
 import { sha256Hex } from "../../plugin/src/hash";
@@ -46,6 +46,13 @@ async function context(opts: { writable?: boolean; notes?: Record<string, string
   return { vault, crypto, view, writer, ctx };
 }
 
+async function revision(ctx: ToolContext, path: string) {
+  const read = await callTool("read", { path }, ctx);
+  const token = /^revision: ([a-f0-9]{64})$/m.exec(read)?.[1];
+  if (!token) throw new Error("Missing revision");
+  return token;
+}
+
 describe("tool surface", () => {
   it("every tool is named, titled and annotated, within the 64-character limit", () => {
     for (const tool of TOOLS) {
@@ -67,6 +74,7 @@ describe("tool surface", () => {
       "recent",
       "read",
       "list",
+      "stat",
     ]);
   });
 
@@ -85,8 +93,9 @@ describe("tool surface", () => {
       list: /List note paths, sizes and times/,
       edit: /fails unless it appears exactly once/,
       recent: /notes changed in N days, newest first/,
-      move: /Folders are derived from path\. Cannot overwrite/,
-      delete: /Delete a note/,
+      stat: /metadata without downloading content/,
+      move: /expected_revision.*Cannot overwrite/,
+      delete: /Delete a file.*expected_revision/,
     };
     expect(Object.keys(contracts).sort()).toEqual(TOOLS.map((t) => t.name).sort());
     for (const tool of TOOLS) {
@@ -378,13 +387,6 @@ describe("write tools", () => {
     expect(new TextDecoder().decode(await view.read(snap.files["Welcome.md"]))).toContain("# Welcome");
   });
 
-  async function revision(ctx: ToolContext, path: string) {
-    const read = await callTool("read", { path }, ctx);
-    const token = /^revision: ([a-f0-9]{64})$/m.exec(read)?.[1];
-    if (!token) throw new Error("Missing revision");
-    return token;
-  }
-
   it("creates, replaces once and rejects a stale version", async () => {
     const { ctx, vault } = await context();
     const path = "New.md";
@@ -402,7 +404,7 @@ describe("write tools", () => {
   it("binds revisions to paths, even for identical entries", async () => {
     const { ctx } = await context();
     const expected_revision = await revision(ctx, "Welcome.md");
-    await callTool("move", { from: "Welcome.md", to: "Moved.md" }, ctx);
+    await callTool("move", { expected_revision, from: "Welcome.md", to: "Moved.md" }, ctx);
     for (const path of ["Moved.md", "Welcome.md"]) {
       await expect(callTool("write", { path, content: "oops", expected_revision }, ctx))
         .rejects.toThrow(/Revision conflict/);
@@ -447,7 +449,7 @@ describe("write tools", () => {
 
   it("still allows an explicit deletion followed by recreation", async () => {
     const { ctx, view } = await context();
-    expect(await callTool("delete", { path: "Welcome.md" }, ctx)).toContain("deleted Welcome.md");
+    expect(await callTool("delete", { expected_revision: await revision(ctx, "Welcome.md"), path: "Welcome.md" }, ctx)).toContain("deleted Welcome.md");
     expect(await callTool("append", { path: "Welcome.md", text: "replaced\n" }, ctx)).toContain(
       "created Welcome.md"
     );
@@ -463,7 +465,7 @@ describe("write tools", () => {
   it("deletes one note and leaves every other entry identical", async () => {
     const { ctx, view } = await context();
     const before = await view.snapshot();
-    expect(await callTool("delete", { path: "Projects/Tea.md" }, ctx)).toContain(
+    expect(await callTool("delete", { expected_revision: await revision(ctx, "Projects/Tea.md"), path: "Projects/Tea.md" }, ctx)).toContain(
       "deleted Projects/Tea.md"
     );
     const after = await view.snapshot({ fresh: true });
@@ -476,7 +478,7 @@ describe("write tools", () => {
 
   it("refuses to delete a note that is not there", async () => {
     const { ctx } = await context();
-    await expect(callTool("delete", { path: "Nope.md" }, ctx)).rejects.toThrow(
+    await expect(callTool("delete", { expected_revision: "0".repeat(64), path: "Nope.md" }, ctx)).rejects.toThrow(
       /does not exist.*nothing to delete/
     );
   });
@@ -487,7 +489,7 @@ describe("write tools", () => {
     const entry = before.files["Projects/Tea.md"];
     vault.requests.length = 0;
 
-    expect(await callTool("move", { from: "Projects/Tea.md", to: "Tea.md" }, ctx)).toContain(
+    expect(await callTool("move", { expected_revision: await revision(ctx, "Projects/Tea.md"), from: "Projects/Tea.md", to: "Tea.md" }, ctx)).toContain(
       "moved Projects/Tea.md to Tea.md"
     );
     const after = await view.snapshot({ fresh: true });
@@ -505,9 +507,9 @@ describe("write tools", () => {
   it("refuses a move onto an occupied path, and one from a missing source", async () => {
     const { ctx, view } = await context();
     await expect(
-      callTool("move", { from: "Projects/Tea.md", to: "Welcome.md" }, ctx)
+      callTool("move", { expected_revision: await revision(ctx, "Projects/Tea.md"), from: "Projects/Tea.md", to: "Welcome.md" }, ctx)
     ).rejects.toThrow(/already exists/);
-    await expect(callTool("move", { from: "Nope.md", to: "Fine.md" }, ctx)).rejects.toThrow(
+    await expect(callTool("move", { expected_revision: "0".repeat(64), from: "Nope.md", to: "Fine.md" }, ctx)).rejects.toThrow(
       /does not exist.*nothing to move/
     );
     // Refused means nothing moved and nothing was replaced.
@@ -529,7 +531,7 @@ describe("write tools", () => {
 
     // move onto a folder that holds files
     await expect(
-      callTool("move", { from: "Welcome.md", to: "Projects" }, ctx)
+      callTool("move", { expected_revision: await revision(ctx, "Welcome.md"), from: "Welcome.md", to: "Projects" }, ctx)
     ).rejects.toThrow(/is a folder in this vault/);
     // append creating a note where a folder already is
     await expect(callTool("append", { path: "Projects", text: "x\n" }, ctx)).rejects.toThrow(
@@ -558,7 +560,8 @@ describe("write tools", () => {
     // Written first, so a per-op check fires on an intermediate state that never reaches R2.
     await Promise.all(writer.seal([
       { kind: "append", path: "Projects", text: "now a note\n" },
-      { kind: "delete", path: "Projects/Roadmap.md" },
+      { kind: "delete", path: "Projects/Roadmap.md",
+        expectedRevision: await fileRevision("Projects/Roadmap.md", (await view.snapshot()).files["Projects/Roadmap.md"]) },
     ]));
     const after = await view.snapshot({ fresh: true });
     expect(Object.keys(after.files)).toEqual(["Projects"]);
@@ -573,7 +576,7 @@ describe("write tools", () => {
     const { ctx, view } = await context({ notes: { "Only/note.md": "solo\n", "T.md": "t\n" } });
     // `Only` stops being a folder in the same operation that makes it a note, so there is no
     // moment at which the map holds both — the clash has to survive the batch to be one.
-    await callTool("move", { from: "Only/note.md", to: "Only" }, ctx);
+    await callTool("move", { expected_revision: await revision(ctx, "Only/note.md"), from: "Only/note.md", to: "Only" }, ctx);
     const after = await view.snapshot({ fresh: true });
     expect(Object.keys(after.files).sort()).toEqual(["Only", "T.md"]);
   });
@@ -598,8 +601,8 @@ describe("write tools", () => {
   it("is refused entirely when the deployment holds no write credential", async () => {
     const { ctx } = await context({ writable: false });
     await expect(callTool("append", { path: "a.md", text: "x" }, ctx)).rejects.toThrow(/read-only/);
-    await expect(callTool("delete", { path: "a.md" }, ctx)).rejects.toThrow(/read-only/);
-    await expect(callTool("move", { from: "a.md", to: "b.md" }, ctx)).rejects.toThrow(/read-only/);
+    await expect(callTool("delete", { expected_revision: "0".repeat(64), path: "a.md" }, ctx)).rejects.toThrow(/read-only/);
+    await expect(callTool("move", { expected_revision: "0".repeat(64), from: "a.md", to: "b.md" }, ctx)).rejects.toThrow(/read-only/);
   });
 
   it("cannot commit when the sync token itself is read-only, even if asked", async () => {
@@ -770,6 +773,7 @@ describe("the shared sync policy governs the agent too", () => {
     expect(listed).not.toContain("Credentials/keys.md");
     expect(listed).toContain("path(s) this vault never syncs are not listed");
     expect(await callTool("search", { query: "hunter2" }, ctx)).toContain("No match in");
+    await expect(callTool("stat", { path: "Credentials/keys.md" }, ctx)).rejects.toThrow(/no note at/);
     await expect(callTool("read", { path: "Credentials/keys.md" }, ctx)).rejects.toThrow(/no note at/);
   });
 
@@ -788,7 +792,7 @@ describe("the shared sync policy governs the agent too", () => {
       { "Welcome.md": "hello\n" }
     );
     await expect(
-      callTool("move", { from: "Welcome.md", to: "Private/smuggled.md" }, ctx)
+      callTool("move", { expected_revision: await revision(ctx, "Welcome.md"), from: "Welcome.md", to: "Private/smuggled.md" }, ctx)
     ).rejects.toThrow(/outside what this vault syncs/);
     const after = await view.snapshot({ fresh: true });
     expect(Object.keys(after.files)).toContain("Welcome.md");
@@ -798,7 +802,7 @@ describe("the shared sync policy governs the agent too", () => {
   it("refuses a move that would land inside the plugin's own folder", async () => {
     const { ctx } = await context();
     await expect(
-      callTool("move", { from: "Welcome.md", to: `${PLUGIN_DIR}/data.json` }, ctx)
+      callTool("move", { expected_revision: await revision(ctx, "Welcome.md"), from: "Welcome.md", to: `${PLUGIN_DIR}/data.json` }, ctx)
     ).rejects.toThrow(/device credentials|not a path this vault syncs/);
   });
 
@@ -1085,6 +1089,79 @@ describe("budgets and configuration", () => {
     ).rejects.toThrow(/credential|never syncs|not a path|outside what/);
     // The writer inherits the view's directory rather than defaulting to `.obsidian`.
     expect(writer instanceof VaultWriter).toBe(true);
+  });
+});
+
+describe("file revision preconditions", () => {
+  const path = "Welcome.md";
+  const edit = { path, old_text: "Welcome", new_text: "Updated" };
+  const move = { from: path, to: "Moved.md" };
+
+  async function stat(ctx: ToolContext, path: string) {
+    return JSON.parse(await callTool("stat", { path }, ctx)) as {
+      path: string; size_bytes: number; modified_ms: number; revision?: string;
+    };
+  }
+
+  it("returns the same revision as read and keeps tokens off read-only connections", async () => {
+    const { ctx } = await context();
+    const meta = await stat(ctx, path);
+    expect(meta.modified_ms).toBeTypeOf("number");
+    expect(meta).toEqual({ path, size_bytes: NOTES[path].length, modified_ms: meta.modified_ms,
+      revision: await revision(ctx, path) });
+    const reader = await context({ writable: false });
+    expect(await stat(reader.ctx, path)).not.toHaveProperty("revision");
+  });
+
+  it("can inspect, move and delete an oversized binary without fetching its blob", async () => {
+    const { ctx, vault, crypto } = await context();
+    const bytes = new Uint8Array(MAX_READ_BYTES + 1);
+    await seed(vault, crypto, { "a.pdf": bytes });
+    vault.requests.length = 0;
+    const a = await stat(ctx, "a.pdf");
+    expect(a.size_bytes).toBe(bytes.length);
+    await callTool("move", { from: "a.pdf", to: "b.pdf", expected_revision: a.revision }, ctx);
+    const b = await stat(ctx, "b.pdf");
+    expect(b.revision).not.toBe(a.revision);
+    await callTool("delete", { path: "b.pdf", expected_revision: b.revision }, ctx);
+    expect(vault.requests.filter(r => r.includes("/api/blobs/"))).toEqual([]);
+  });
+
+  for (const [tool, args] of [["move", move], ["delete", { path }], ["edit", edit]] as const) {
+    it(`fails closed for missing or malformed guards on ${tool}`, async () => {
+      const { ctx, vault } = await context();
+      const original = vault.head;
+      if (tool !== "edit") await expect(callTool(tool, args, ctx)).rejects.toThrow(/expected_revision/);
+      for (const expected_revision of ["", null, false, "bad"]) {
+        await expect(callTool(tool, { ...args, expected_revision }, ctx)).rejects.toThrow(/expected_revision/);
+      }
+      expect(vault.head).toBe(original);
+    });
+
+    it(`rejects a stale ${tool} when a device wins the commit race`, async () => {
+      const { ctx, vault, crypto } = await context();
+      const expected_revision = await revision(ctx, path);
+      let winner: string | null = null;
+      vault.before = async url => {
+        if (url !== "/api/commit") return;
+        vault.before = undefined;
+        winner = await seed(vault, crypto, { ...NOTES, [path]: "# Welcome\ndevice addition" });
+      };
+      await expect(callTool(tool, { ...args, expected_revision }, ctx)).rejects.toThrow(/Revision conflict/);
+      expect(vault.head).toBe(winner);
+      expect(await callTool("read", { path }, ctx)).toContain("device addition");
+    });
+  }
+
+  it("allows a matching guarded edit and an independent exact edit without a token", async () => {
+    const { ctx } = await context();
+    const expected_revision = await revision(ctx, path);
+    await callTool("edit", { ...edit, expected_revision }, ctx);
+    await callTool("append", { path, text: "device addition" }, ctx);
+    await callTool("edit", { path, old_text: "Updated", new_text: "Final" }, ctx);
+    const result = await callTool("read", { path }, ctx);
+    expect(result).toContain("Final");
+    expect(result).toContain("device addition");
   });
 });
 
@@ -1447,6 +1524,7 @@ describe("AGENT_DENY: paths this connector has no permission on", () => {
     const { ctx } = await denied();
     expect(await callTool("list", {}, ctx)).not.toContain("Vault Keys");
     expect(await callTool("search", { query: "AKIA" }, ctx)).toContain("No match");
+    await expect(callTool("stat", { path: "Vault Keys/aws.md" }, ctx)).rejects.toThrow(/no note at/);
     await expect(callTool("read", { path: "Vault Keys/aws.md" }, ctx)).rejects.toThrow(/no note at/);
   });
 
@@ -1457,9 +1535,9 @@ describe("AGENT_DENY: paths this connector has no permission on", () => {
     for (const [name, args] of [
       ["append", { path: "Vault Keys/new.md", text: "x" }],
       ["append", { path: "Vault Keys/aws.md", text: "x" }],
-      ["delete", { path: "Vault Keys/aws.md" }],
-      ["move", { from: "Notes/ok.md", to: "Vault Keys/moved.md" }],
-      ["move", { from: "Vault Keys/aws.md", to: "Notes/leaked.md" }],
+      ["delete", { expected_revision: "0".repeat(64), path: "Vault Keys/aws.md" }],
+      ["move", { expected_revision: "0".repeat(64), from: "Notes/ok.md", to: "Vault Keys/moved.md" }],
+      ["move", { expected_revision: "0".repeat(64), from: "Vault Keys/aws.md", to: "Notes/leaked.md" }],
     ] as const) {
       await expect(callTool(name, args, ctx), name + JSON.stringify(args)).rejects.toThrow(
         /has no permission on/

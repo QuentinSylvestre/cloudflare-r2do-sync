@@ -180,7 +180,7 @@ describe("tools/list", () => {
   it("advertises only the read tools on a read-only deployment", async () => {
     const res = await rpc(req("tools/list"), { writable: async () => false });
     const body = await res.json<{ result: { tools: { name: string; annotations: { readOnlyHint: boolean } }[] } }>();
-    expect(body.result.tools.map((t) => t.name)).toEqual(["search", "recent", "read", "list"]);
+    expect(body.result.tools.map((t) => t.name)).toEqual(["search", "recent", "read", "list", "stat"]);
     expect(body.result.tools.every((t) => t.annotations.readOnlyHint)).toBe(true);
   });
 
@@ -192,6 +192,7 @@ describe("tools/list", () => {
       "recent",
       "read",
       "list",
+      "stat",
       "append",
       "edit",
       "write",

@@ -107,7 +107,7 @@ const AGENT_NOTE_POINTER =
 /**
  * Ordered by how often a tool is reached for, and every contract inside 80 characters.
  *
- * **The order** is orientation first (`search`, `recent`, `read`, `list`), then mutation by
+ * **The order** is orientation first (`search`, `recent`, `read`, `list`, `stat`), then mutation by
  * blast radius (`append`, `edit`, `write`, `move`, `delete`). Frequency is not the criterion —
  * first-glance value is: `recent` answers "what has this person been working on", which is the
  * question that comes *before* knowing what to search for, while `delete`/`move`/`append` are
@@ -222,6 +222,20 @@ export const TOOLS: ToolDescriptor[] = [
     annotations: READS,
   },
   {
+    name: "stat",
+    title: "Inspect file metadata",
+    description:
+      "Get file metadata without downloading content. Writable agents get a revision." +
+      AGENT_NOTE_POINTER,
+    inputSchema: {
+      type: "object",
+      properties: { path: str("Exact vault path of a note or attachment.") },
+      required: ["path"],
+      additionalProperties: false,
+    },
+    annotations: READS,
+  },
+  {
     name: "append",
     title: "Append to a note",
     description:
@@ -248,6 +262,7 @@ export const TOOLS: ToolDescriptor[] = [
       type: "object",
       properties: {
         path: str("Exact vault path."),
+        expected_revision: str("Optional revision from read or stat. If supplied, any file change blocks this edit."),
         replace_all: {
           type: "boolean",
           description:
@@ -283,15 +298,16 @@ export const TOOLS: ToolDescriptor[] = [
     name: "move",
     title: "Move or rename a note",
     description:
-      "Folders are derived from path. Cannot overwrite." +
+      "Move requires expected_revision from read or stat. Cannot overwrite." +
       AGENT_NOTE_POINTER,
     inputSchema: {
       type: "object",
       properties: {
+        expected_revision: str("Source revision from read or stat. Review changes before retrying."),
         from: str("Exact vault path of the note to move."),
         to: str("New vault path. Must not already exist."),
       },
-      required: ["from", "to"],
+      required: ["from", "to", "expected_revision"],
       additionalProperties: false,
     },
     // Not destructive: nothing is replaced or lost, because an occupied destination is refused
@@ -302,14 +318,15 @@ export const TOOLS: ToolDescriptor[] = [
     name: "delete",
     title: "Delete a note",
     description:
-      "Delete a note. Folders are derived from path." +
+      "Delete a file. Requires expected_revision from read or stat." +
       AGENT_NOTE_POINTER,
     inputSchema: {
       type: "object",
       properties: {
-        path: str("Exact vault path of the note to delete."),
+        path: str("Exact vault path of the file to delete."),
+        expected_revision: str("Revision from read or stat. Review changes before retrying."),
       },
-      required: ["path"],
+      required: ["path", "expected_revision"],
       additionalProperties: false,
     },
     annotations: WRITES(true),
@@ -358,15 +375,23 @@ const asBool = (args: Record<string, unknown>, key: string): boolean => {
   throw new VaultError(`"${key}" must be true or false`);
 };
 
+function requiredRevision(args: Record<string, unknown>): string {
+  const revision = asString(args, "expected_revision");
+  if (!/^[a-f0-9]{64}$/.test(revision)) {
+    throw new VaultError("Use the exact expected_revision from read or stat.");
+  }
+  return revision;
+}
+
+function optionalRevision(args: Record<string, unknown>): string | undefined {
+  return Object.hasOwn(args, "expected_revision") ? requiredRevision(args) : undefined;
+}
+
 /** Builds the write op for a tool call, so the dispatch stays one line per tool. */
 function writeOp(name: string, args: Record<string, unknown>): WriteOp {
   switch (name) {
     case "write": {
-      const expectedRevision = Object.hasOwn(args, "expected_revision")
-        ? asString(args, "expected_revision") : undefined;
-      if (expectedRevision !== undefined && !/^[a-f0-9]{64}$/.test(expectedRevision)) {
-        throw new VaultError("Use the exact expected_revision from read or omit it for creation.");
-      }
+      const expectedRevision = optionalRevision(args);
       return { kind: "write", path: asString(args, "path"), content: asString(args, "content"), expectedRevision };
     }
     case "append":
@@ -374,15 +399,16 @@ function writeOp(name: string, args: Record<string, unknown>): WriteOp {
     case "edit":
       return {
         kind: "edit",
+        expectedRevision: optionalRevision(args),
         path: asString(args, "path"),
         oldText: asString(args, "old_text"),
         newText: asString(args, "new_text"),
         replaceAll: asBool(args, "replace_all"),
       };
     case "delete":
-      return { kind: "delete", path: asString(args, "path") };
+      return { kind: "delete", expectedRevision: requiredRevision(args), path: asString(args, "path") };
     default:
-      return { kind: "move", from: asString(args, "from"), to: asString(args, "to") };
+      return { kind: "move", expectedRevision: requiredRevision(args), from: asString(args, "from"), to: asString(args, "to") };
   }
 }
 
@@ -536,6 +562,18 @@ async function runTool(
           : `${result.scanned} searched`;
       const extra = extraIndexedHit ? "; more matches than returned — raise max_results" : "";
       return `${result.hits.length} match(es):\n\n${body}\n\n(${coverage}${extra})`;
+    }
+
+    case "stat": {
+      const { files } = await ctx.view.snapshot();
+      const path = asString(args, "path");
+      const entry = entryOf(files, path);
+      return JSON.stringify({
+        path,
+        size_bytes: entry.size,
+        modified_ms: entry.mtime,
+        revision: ctx.writable ? await fileRevision(path, entry) : undefined,
+      });
     }
 
     case "read": {

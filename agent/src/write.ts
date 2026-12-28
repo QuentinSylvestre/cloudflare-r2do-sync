@@ -20,12 +20,18 @@ export function fileRevision(path: string, entry: FileEntry): Promise<string> {
   return sha256Hex(new TextEncoder().encode(identity));
 }
 
+async function checkRevision(path: string, entry: FileEntry | undefined, expected: string): Promise<void> {
+  if (!entry || expected !== await fileRevision(path, entry)) {
+    throw new VaultError("Revision conflict. Review the current file and reconcile changes before retrying.");
+  }
+}
+
 export type WriteOp =
   | { kind: "write"; path: string; content: string; expectedRevision?: string }
   | { kind: "append"; path: string; text: string }
-  | { kind: "edit"; path: string; oldText: string; newText: string; replaceAll?: boolean }
-  | { kind: "delete"; path: string }
-  | { kind: "move"; from: string; to: string };
+  | { kind: "edit"; path: string; oldText: string; newText: string; replaceAll?: boolean; expectedRevision?: string }
+  | { kind: "delete"; path: string; expectedRevision: string }
+  | { kind: "move"; from: string; to: string; expectedRevision: string };
 
 /**
  * Every vault path an op touches — both ends of a `move`.
@@ -355,11 +361,10 @@ export class VaultWriter {
     // scope predicate says the same thing today, but this is structural: the agent cannot
     // remove or read a note that is hidden from it even if a predicate goes stale.
     if (op.kind === "delete") {
-      // Deliberately no hash, no confirmation, no percent cap: `rm` semantics, owner's call.
-      // Recovery is snapshot history within GC retention, which is what that budget buys.
       if (!Object.hasOwn(visible, op.path)) {
         throw new VaultError(`"${op.path}" does not exist, so there is nothing to delete`);
       }
+      await checkRevision(op.path, visible[op.path], op.expectedRevision);
       delete files[op.path];
       delete visible[op.path];
       return `deleted ${op.path}`;
@@ -370,6 +375,7 @@ export class VaultWriter {
       if (entry === undefined) {
         throw new VaultError(`"${op.from}" does not exist, so there is nothing to move`);
       }
+      await checkRevision(op.from, entry, op.expectedRevision);
       // The one deliberate departure from `rename`'s silent clobber. Overwriting a *different*
       // note by accident is the worst surprise this surface can produce, and an agent that
       // means it can delete the destination first.
@@ -390,15 +396,11 @@ export class VaultWriter {
 
     // Inside the CAS loop so every retry checks the same caller-supplied condition.
     // A carried but invisible file must never be mistaken for a free path.
-    if (op.kind === "write") {
-      const entry = visible[op.path];
-      if (op.expectedRevision === undefined) {
-        if (Object.hasOwn(files, op.path)) {
-          throw new VaultError("Path already exists. Read it and reconcile before replacing with expected_revision.");
-        }
-      } else if (!entry || op.expectedRevision !== await fileRevision(op.path, entry)) {
-        throw new VaultError("Revision conflict. Read the current note and reconcile changes before retrying.");
-      }
+    if (op.kind === "write" && op.expectedRevision === undefined && Object.hasOwn(files, op.path)) {
+      throw new VaultError("Path already exists. Read it and reconcile before replacing with expected_revision.");
+    }
+    if ((op.kind === "write" || op.kind === "edit") && op.expectedRevision !== undefined) {
+      await checkRevision(op.path, visible[op.path], op.expectedRevision);
     }
 
     const { entry, bytes, summary } = await this.#nextContent(op, visible);
