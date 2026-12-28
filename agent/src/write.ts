@@ -11,10 +11,17 @@ import { sha256Hex } from "../../plugin/src/hash";
 import { countLines } from "../../plugin/src/lines";
 import { alwaysSkip, isUnderDir, pathError, selfDirs } from "../../plugin/src/paths";
 import { blobKey, buildManifest, type FileEntry } from "../../plugin/src/types";
-import { VaultError, type VaultView } from "./vault";
+import { MAX_READ_BYTES, VaultError, type VaultView } from "./vault";
 import { ulid } from "./ulid";
 
+// A per-file precondition, not an authorization token. An unrelated commit leaves it valid.
+export function fileRevision(path: string, entry: FileEntry): Promise<string> {
+  const identity = JSON.stringify(["v1", path, entry.h, entry.mtime, entry.c ?? null]);
+  return sha256Hex(new TextEncoder().encode(identity));
+}
+
 export type WriteOp =
+  | { kind: "write"; path: string; content: string; expectedRevision?: string }
   | { kind: "append"; path: string; text: string }
   | { kind: "edit"; path: string; oldText: string; newText: string; replaceAll?: boolean }
   | { kind: "delete"; path: string }
@@ -334,7 +341,7 @@ export class VaultWriter {
   /**
    * Applies one op to the in-progress path map and says what it did.
    *
-   * It mutates `files` itself because two of the four ops change no content at all: `delete`
+   * It mutates `files` itself because two of the five ops change no content at all: `delete`
    * removes a key and `move` renames one. Routing those through a "here is the new entry"
    * return would have needed a second shape for "and here is the key to drop", which is how a
    * map mutation ends up expressed in two places.
@@ -381,6 +388,19 @@ export class VaultWriter {
       return `moved ${op.from} to ${op.to}`;
     }
 
+    // Inside the CAS loop so every retry checks the same caller-supplied condition.
+    // A carried but invisible file must never be mistaken for a free path.
+    if (op.kind === "write") {
+      const entry = visible[op.path];
+      if (op.expectedRevision === undefined) {
+        if (Object.hasOwn(files, op.path)) {
+          throw new VaultError("Path already exists. Read it and reconcile before replacing with expected_revision.");
+        }
+      } else if (!entry || op.expectedRevision !== await fileRevision(op.path, entry)) {
+        throw new VaultError("Revision conflict. Read the current note and reconcile changes before retrying.");
+      }
+    }
+
     const { entry, bytes, summary } = await this.#nextContent(op, visible);
     const c = await this.#view.store(entry.h, bytes);
     const stored = c === undefined ? entry : { ...entry, c };
@@ -390,7 +410,7 @@ export class VaultWriter {
   }
 
   async #nextContent(
-    op: Extract<WriteOp, { kind: "append" | "edit" }>,
+    op: Extract<WriteOp, { kind: "append" | "edit" | "write" }>,
     files: Record<string, FileEntry>
   ): Promise<{ entry: FileEntry; bytes: Uint8Array; summary: string }> {
     const existing = files[op.path];
@@ -415,6 +435,13 @@ export class VaultWriter {
     let text: string;
     let summary: string;
     switch (op.kind) {
+      case "write": {
+        if (op.content.includes("\0")) throw new VaultError("Content must be text without NUL bytes.");
+        text = op.content;
+        if (text.startsWith("\uFEFF")) bom = "";
+        summary = current === null ? `created ${op.path}` : `replaced ${op.path}`;
+        break;
+      }
       case "append": {
         if (current === null) {
           text = op.text;
@@ -463,6 +490,9 @@ export class VaultWriter {
     }
 
     const bytes = new TextEncoder().encode(bom + text);
+    if (op.kind === "write" && bytes.length > MAX_READ_BYTES) {
+      throw new VaultError("Content exceeds the connector's read limit.");
+    }
     const h = await sha256Hex(bytes);
     const lines = countLines(bytes);
     const entry: FileEntry = {
