@@ -935,9 +935,7 @@ describe("budgets and configuration", () => {
     expect(blobReads).toBeLessThanOrEqual(BLOB_BUDGET);
   });
 
-  // DO SQLite has `LIKE` and no regular expressions, so an index that answered a `regex: true`
-  // query would be applying substring semantics to a pattern — confidently wrong rather than
-  // slow. The scan is the only correct path, current index or not.
+  // Keep regex on the bounded scan even when a substring index is ready.
   it("never lets the index answer a regular-expression search", async () => {
     const vault = fakeVault();
     const crypto = await testCrypto();
@@ -977,8 +975,6 @@ describe("budgets and configuration", () => {
     expect(wide).toContain("# Tea");
   });
 
-  // Rows built under a wider policy are never served (the key carries the policy), but they are
-  // plaintext of notes the owner just excluded, so they must not wait for the next search.
   it("drops index rows when the policy narrows under an unchanged head, and reuses them otherwise", async () => {
     const vault = fakeVault();
     const crypto = await testCrypto();
@@ -1000,7 +996,7 @@ describe("budgets and configuration", () => {
           index: new SearchIndex(state.storage.sql),
         };
         const rows = () =>
-          state.storage.sql.exec<{ path: string }>("SELECT path FROM notes ORDER BY path").toArray().map((r) => r.path);
+          state.storage.sql.exec("SELECT id FROM search_cipher_v1").toArray().length;
 
         await callTool("search", { query: "tea" }, ctx);
         vault.requests.length = 0;
@@ -1021,9 +1017,8 @@ describe("budgets and configuration", () => {
     expect(seen.reused).toMatch(/\(all \d+ searched/);
     expect(seen.reused).toContain("Secret.md");
     expect(seen.reusedReads).toBe(0);
-    expect(seen.rowsBefore).toEqual(["Secret.md", "Welcome.md"]);
-    // Narrowed: the excluded note's plaintext is gone from storage, and from every answer.
-    expect(seen.rowsAfter).not.toContain("Secret.md");
+    expect(seen.rowsBefore).toBe(2);
+    expect(seen.rowsAfter).toBe(0);
     expect(seen.narrowed).not.toContain("Secret.md");
     expect(seen.narrowed).not.toContain("informant");
   });

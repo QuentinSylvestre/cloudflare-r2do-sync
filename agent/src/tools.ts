@@ -489,9 +489,7 @@ export async function callTool(
   try {
     return await runTool(name, args, ctx);
   } finally {
-    // Every tool reads the current policy on its way through. The search index's rows are
-    // plaintext, so once the policy has moved they are dropped now — not whenever a search
-    // next happens to catch up past them.
+    // Evict decoded text and encrypted rows when the policy changes, even on a non-search call.
     const policy = ctx.view.policyFingerprint;
     if (policy !== null) optionalIndex(() => ctx.index?.retainPolicy(policy));
   }
@@ -521,6 +519,13 @@ async function runTool(
       // Only a current index under this exact policy can answer. Regex is always
       // scanned. Keep argument validation and authoritative reads outside cache guards.
       const key = { head, policy };
+      if (!regex && index && generation !== undefined) {
+        try {
+          await index.restore(ctx.view, key, files, generation);
+        } catch {
+          console.warn("Search cache restore failed");
+        }
+      }
       let result = optionalIndex(() =>
         !regex && index?.isCurrent(key) ? index.query(plan) : undefined
       );

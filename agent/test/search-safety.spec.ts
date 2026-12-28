@@ -84,13 +84,13 @@ describe("search coverage", () => {
     }
   }));
 
-  it("reports a coverage gap through a transient outage and retries the same hash", () => run(async (sql, state) => {
-    const { search, vault } = await fixture(sql);
+  it("reports a coverage gap through a transient outage and retries the same hash", () => run(async (sql) => {
+    const { search, vault, index } = await fixture(sql);
     vault.before = async (url) => {
       if (url.startsWith("/api/blobs/")) throw new Error("offline");
     };
     expect(await search()).toContain("no answer, not no match");
-    expect((await state.indexStatus()).pending).toBe(1);
+    expect(index.status().pending).toBe(1);
     expect(await search()).not.toContain("all");
     vault.before = undefined;
     expect(await search()).toContain("note.md");
@@ -120,7 +120,7 @@ describe("search coverage", () => {
       release();
       await old;
       expect(index.status().head).toBe(action === "drop" ? null : vault.head);
-      expect(sql.exec("SELECT path FROM notes WHERE path = 'note.md'").toArray()).toEqual([]);
+      expect(sql.exec("SELECT id FROM search_cipher_v1").toArray()).toHaveLength(action === "drop" ? 0 : 1);
     }));
   }
 });
@@ -147,5 +147,82 @@ describe("optional search index", () => {
     });
     expect(result).toContain("appended");
     expect(new TextDecoder().decode(await view.read((await view.snapshot()).files["note.md"]))).toBe("ÉCOLE\nonce");
+  }));
+});
+
+describe("ciphertext search cache", () => {
+  const cold = (view: VaultView, index: SearchIndex, query: string) =>
+    callTool("search", { query }, { view, index, writable: false,
+      enqueue: async () => { throw new Error("read only"); } });
+
+  it("persists only sync ciphertext and restores from the current manifest without blob GETs", () => run(async sql => {
+    const { search, vault, view } = await fixture(sql, "private phrase");
+    await search("private");
+    const { files } = await view.snapshot();
+    const rows = sql.exec<{ id: string; body: ArrayBuffer }>("SELECT * FROM search_cipher_v1").toArray();
+    expect(rows).toHaveLength(1);
+    expect(Object.keys(rows[0]).sort()).toEqual(["body", "id"]);
+    expect(rows[0].id).toBe(files["note.md"].c);
+    expect(new Uint8Array(rows[0].body)).toEqual(vault.blobs.get(rows[0].id));
+    const restarted = new SearchIndex(sql);
+    expect(restarted.status().head).toBeNull();
+    vault.requests.length = 0;
+    expect(await cold(view, restarted, "phrase")).toContain("all 1 searched");
+    expect(vault.requests.some(r => r.includes("/api/blobs/"))).toBe(false);
+    restarted.drop();
+    expect(sql.exec("SELECT id FROM search_cipher_v1").toArray()).toEqual([]);
+    expect(restarted.status().rows).toBe(0);
+  }));
+
+  it("rejects a corrupted cache entry, falls back and repairs it", () => run(async sql => {
+    const { search, view, vault } = await fixture(sql, "trusted");
+    await search("trusted");
+    sql.exec("UPDATE search_cipher_v1 SET body = zeroblob(length(body))");
+    vault.requests.length = 0;
+    expect(await cold(view, new SearchIndex(sql), "trusted")).toContain("note.md");
+    expect(vault.requests.some(r => r.includes("/api/blobs/"))).toBe(true);
+    vault.requests.length = 0;
+    expect(await cold(view, new SearchIndex(sql), "trusted")).toContain("all 1 searched");
+    expect(vault.requests.some(r => r.includes("/api/blobs/"))).toBe(false);
+  }));
+
+  it("prunes newly denied notes before decrypting after restart", () => run(async sql => {
+    const { search, vault, crypto } = await fixture(sql, "private");
+    await search("private");
+    const view = new VaultView({ api: new SyncApi({ baseUrl: "https://vault.test", token: "t", http: vault.http }),
+      crypto, deny: "note.md" });
+    let opened = false;
+    view.readForIndex = async () => { opened = true; throw new Error("denied"); };
+    expect(await cold(view, new SearchIndex(sql), "private")).not.toContain("note.md");
+    expect(opened).toBe(false);
+    expect(sql.exec("SELECT id FROM search_cipher_v1").toArray()).toEqual([]);
+  }));
+
+  it("resumes a partial build without refetching stored entries", () => run(async sql => {
+    const { vault, view, crypto, index } = await fixture(sql);
+    await seed(vault, crypto, { "a.md": "one", "b.md": "two" });
+    const snap = await view.snapshot();
+    await index.catchUp(view, snap, snap.files, { budget: 1 });
+    const next = new SearchIndex(sql);
+    vault.requests.length = 0;
+    await next.restore(view, snap, snap.files, next.beginSearch());
+    expect(next.status().pending).toBe(1);
+    expect(await next.catchUp(view, snap, snap.files)).toBe(true);
+    expect(vault.requests.filter(r => r.includes("/api/blobs/"))).toHaveLength(1);
+  }));
+
+  it("fences a drop during asynchronous rehydration", () => run(async sql => {
+    const { search, view } = await fixture(sql);
+    await search();
+    const snap = await view.snapshot();
+    const next = new SearchIndex(sql);
+    const load = view.readForIndex.bind(view);
+    view.readForIndex = async (entry, cached) => {
+      const data = await load(entry, cached);
+      next.drop();
+      return data;
+    };
+    await next.restore(view, snap, snap.files, next.beginSearch());
+    expect(next.status()).toEqual({ head: null, pending: 0, rows: 0 });
   }));
 });
