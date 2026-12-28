@@ -29,7 +29,7 @@ async function checkRevision(path: string, entry: FileEntry | undefined, expecte
 export type WriteOp =
   | { kind: "write"; path: string; content: string; expectedRevision?: string }
   | { kind: "append"; path: string; text: string }
-  | { kind: "edit"; path: string; oldText: string; newText: string; replaceAll?: boolean; expectedRevision?: string }
+  | { kind: "edit"; path: string; oldText: string; newText: string; replaceAll?: boolean; expectedRevision: string }
   | { kind: "delete"; path: string; expectedRevision: string }
   | { kind: "move"; from: string; to: string; expectedRevision: string };
 
@@ -50,6 +50,7 @@ function instructionFile(path: string): boolean {
 // Conversation approval is a client responsibility. Enforce the parts the
 // server can verify, including both endpoints of a rename, before any upload.
 function checkInstructions(op: WriteOp): void {
+  if (op.kind === "edit" && !op.expectedRevision) throw new VaultError("An edit requires expected_revision.");
   if (!opPaths(op).some(instructionFile)) return;
   if (op.kind === "write" && op.expectedRevision === undefined && op.content.trim()) return;
   if (op.kind === "edit" && op.expectedRevision && !op.replaceAll) return;
@@ -420,7 +421,7 @@ export class VaultWriter {
     if (op.kind === "write" && op.expectedRevision === undefined && Object.hasOwn(files, op.path)) {
       throw new VaultError("Path already exists. Read it and reconcile before replacing with expected_revision.");
     }
-    if ((op.kind === "write" || op.kind === "edit") && op.expectedRevision !== undefined) {
+    if ((op.kind === "edit" || op.kind === "write") && op.expectedRevision !== undefined) {
       await checkRevision(op.path, visible[op.path], op.expectedRevision);
     }
 

@@ -341,7 +341,7 @@ describe("write tools", () => {
     expect(
       await callTool(
         "edit",
-        { path: "Projects/Roadmap.md", old_text: "- [", new_text: "* [", replace_all: true },
+        { expected_revision: await revision(ctx, "Projects/Roadmap.md"), path: "Projects/Roadmap.md", old_text: "- [", new_text: "* [", replace_all: true },
         ctx
       )
     ).toContain("2 occurrence(s)");
@@ -353,23 +353,23 @@ describe("write tools", () => {
     // Zero matches fails in both modes. "Replace all of them" is not an answer to "there are
     // none of them", and succeeding silently would report an edit no later read could find.
     await expect(
-      callTool("edit", { path: "Welcome.md", old_text: "absent", new_text: "x", replace_all: true }, ctx)
+      callTool("edit", { expected_revision: await revision(ctx, "Welcome.md"), path: "Welcome.md", old_text: "absent", new_text: "x", replace_all: true }, ctx)
     ).rejects.toThrow(/does not appear/);
   });
 
   it("edits a unique string, and refuses an ambiguous or absent one", async () => {
     const { ctx, view } = await context();
-    expect(await callTool("edit", { path: "Projects/Tea.md", old_text: "60C", new_text: "50C" }, ctx)).toContain(
+    expect(await callTool("edit", { expected_revision: await revision(ctx, "Projects/Tea.md"), path: "Projects/Tea.md", old_text: "60C", new_text: "50C" }, ctx)).toContain(
       "edited"
     );
     const snap = await view.snapshot({ fresh: true });
     expect(new TextDecoder().decode(await view.read(snap.files["Projects/Tea.md"]))).toContain("50C");
 
     await expect(
-      callTool("edit", { path: "Projects/Tea.md", old_text: "absent", new_text: "x" }, ctx)
+      callTool("edit", { expected_revision: await revision(ctx, "Projects/Tea.md"), path: "Projects/Tea.md", old_text: "absent", new_text: "x" }, ctx)
     ).rejects.toThrow(/does not appear/);
     await expect(
-      callTool("edit", { path: "Projects/Roadmap.md", old_text: "- [", new_text: "* [" }, ctx)
+      callTool("edit", { expected_revision: await revision(ctx, "Projects/Roadmap.md"), path: "Projects/Roadmap.md", old_text: "- [", new_text: "* [" }, ctx)
     ).rejects.toThrow(/appears 2 times/);
   });
 
@@ -459,7 +459,7 @@ describe("write tools", () => {
     const schema = TOOLS.find((t) => t.name === "append")!.inputSchema as {
       properties: Record<string, unknown>;
     };
-    expect(Object.keys(schema.properties)).toEqual(["path", "text"]);
+    expect(Object.keys(schema.properties)).toEqual(["path", "operation_id", "text"]);
   });
 
   it("deletes one note and leaves every other entry identical", async () => {
@@ -588,10 +588,10 @@ describe("write tools", () => {
     const { ctx, view } = await context({ notes: { "A.md": "abc", "E.md": "" } });
     for (const path of ["A.md", "E.md"]) {
       await expect(
-        callTool("edit", { path, old_text: "", new_text: "X", replace_all: true }, ctx)
+        callTool("edit", { expected_revision: await revision(ctx,path), path, old_text: "", new_text: "X", replace_all: true }, ctx)
       ).rejects.toThrow(/"old_text" is empty/);
       await expect(
-        callTool("edit", { path, old_text: "", new_text: "X" }, ctx)
+        callTool("edit", { expected_revision: await revision(ctx,path), path, old_text: "", new_text: "X" }, ctx)
       ).rejects.toThrow(/"old_text" is empty/);
     }
     const after = await view.snapshot({ fresh: true });
@@ -1126,7 +1126,7 @@ describe("file revision preconditions", () => {
     it(`fails closed for missing or malformed guards on ${tool}`, async () => {
       const { ctx, vault } = await context();
       const original = vault.head;
-      if (tool !== "edit") await expect(callTool(tool, args, ctx)).rejects.toThrow(/expected_revision/);
+      await expect(callTool(tool, args, ctx)).rejects.toThrow(/expected_revision/);
       for (const expected_revision of ["", null, false, "bad"]) {
         await expect(callTool(tool, { ...args, expected_revision }, ctx)).rejects.toThrow(/expected_revision/);
       }
@@ -1148,12 +1148,12 @@ describe("file revision preconditions", () => {
     });
   }
 
-  it("allows a matching guarded edit and an independent exact edit without a token", async () => {
+  it("requires a fresh revision after an intervening append", async () => {
     const { ctx } = await context();
     const expected_revision = await revision(ctx, path);
     await callTool("edit", { ...edit, expected_revision }, ctx);
     await callTool("append", { path, text: "device addition" }, ctx);
-    await callTool("edit", { path, old_text: "Updated", new_text: "Final" }, ctx);
+    await callTool("edit", { expected_revision: await revision(ctx,path), path, old_text: "Updated", new_text: "Final" }, ctx);
     const result = await callTool("read", { path }, ctx);
     expect(result).toContain("Final");
     expect(result).toContain("device addition");

@@ -27,6 +27,10 @@ async function build(notes: Record<string, string | Uint8Array>, policy?: Record
   return { vault, crypto, view, writer, ctx };
 }
 
+async function revision(ctx: ToolContext, path: string) {
+  return fileRevision(path, (await ctx.view.snapshot()).files[path]);
+}
+
 describe("a refusal must not name what the agent cannot see", () => {
   it("never names an excluded file in a folder-conflict message", async () => {
     const { ctx } = await build(
@@ -196,7 +200,7 @@ describe("write gates ignore case; reads do not", () => {
   const mutations = (dir: string): { tool: string; args: Record<string, unknown> }[] => [
     { tool: "append", args: { path: `${dir}/new.md`, text: "x\n" } },
     { tool: "append", args: { path: `${dir}/old.md`, text: "x\n" } },
-    { tool: "edit", args: { path: `${dir}/old.md`, old_text: "legacy", new_text: "changed" } },
+    { tool: "edit", args: { expected_revision: "0".repeat(64), path: `${dir}/old.md`, old_text: "legacy", new_text: "changed" } },
     { tool: "delete", args: { expected_revision: "0".repeat(64), path: `${dir}/old.md` } },
     { tool: "move", args: { expected_revision: "0".repeat(64), from: `${dir}/old.md`, to: "Moved.md" } },
     { tool: "move", args: { expected_revision: "0".repeat(64), from: "Welcome.md", to: `${dir.toUpperCase()}/Welcome.md` } },
@@ -239,7 +243,7 @@ describe("lossless note mutations", () => {
     it(`refuses ${tool} on malformed UTF-8 and binary content before uploading`, async () => {
       for (const byte of [0xff, 0]) {
         const { ctx, vault } = await build({ [path]: new Uint8Array([65, byte]) });
-        await expect(callTool(tool, { path, old_text: "A", new_text: "B", text: "B" }, ctx))
+        await expect(callTool(tool, { expected_revision: await revision(ctx,path), path, old_text: "A", new_text: "B", text: "B" }, ctx))
           .rejects.toThrow('"note.md" is not a text file, so it was not changed.');
         expect(vault.requests.every((r) => r.startsWith("GET "))).toBe(true);
       }
@@ -251,14 +255,14 @@ describe("lossless note mutations", () => {
     const bytes = async () => view.read((await view.snapshot()).files[path]);
     await callTool("append", { path, text: "first" }, ctx);
     expect(await bytes()).toEqual(encode("\uFEFFfirst"));
-    await callTool("edit", { path, old_text: "first", new_text: "second" }, ctx);
+    await callTool("edit", { expected_revision: await revision(ctx,path), path, old_text: "first", new_text: "second" }, ctx);
     expect(await bytes()).toEqual(encode("\uFEFFsecond"));
   });
 
   it("inserts replacement characters literally, including dollar patterns", async () => {
     const { ctx, view } = await build({ [path]: "price: OLD!" });
     const replacement = "$$ $& $` $'";
-    await callTool("edit", { path, old_text: "OLD", new_text: replacement }, ctx);
+    await callTool("edit", { expected_revision: await revision(ctx,path), path, old_text: "OLD", new_text: replacement }, ctx);
     expect(await view.read((await view.snapshot()).files[path])).toEqual(encode(`price: ${replacement}!`));
   });
 
@@ -266,8 +270,8 @@ describe("lossless note mutations", () => {
     const { ctx, view } = await build({ [path]: "😀" });
     const half = "\uD83D";
     const refused = /contains half of a character/;
-    await expect(callTool("edit", { path, old_text: half, new_text: "X" }, ctx)).rejects.toThrow(refused);
-    await expect(callTool("edit", { path, old_text: "😀", new_text: half }, ctx)).rejects.toThrow(refused);
+    await expect(callTool("edit", { expected_revision: await revision(ctx,path), path, old_text: half, new_text: "X" }, ctx)).rejects.toThrow(refused);
+    await expect(callTool("edit", { expected_revision: await revision(ctx,path), path, old_text: "😀", new_text: half }, ctx)).rejects.toThrow(refused);
     await expect(callTool("append", { path, text: `a${half}` }, ctx)).rejects.toThrow(refused);
     await expect(callTool("append", { path: `${half}.md`, text: "a" }, ctx)).rejects.toThrow(refused);
     expect(await view.read((await view.snapshot()).files[path])).toEqual(encode("😀"));
@@ -277,7 +281,7 @@ describe("lossless note mutations", () => {
 
   it("counts overlaps for uniqueness but replaces non-overlapping matches in all mode", async () => {
     const { ctx } = await build({ [path]: "banana" });
-    const edit = { path, old_text: "ana", new_text: "X" };
+    const edit = { expected_revision: await revision(ctx,path), path, old_text: "ana", new_text: "X" };
     await expect(callTool("edit", edit, ctx)).rejects.toThrow(/appears 2 times/);
     expect(await callTool("edit", { ...edit, replace_all: true }, ctx)).toContain("1 occurrence");
     expect(await callTool("read", { path }, ctx)).toContain("bXna");
@@ -285,14 +289,14 @@ describe("lossless note mutations", () => {
 
   it("finds a unique anchor starting inside an earlier partial match", async () => {
     const { ctx, view } = await build({ [path]: "abababac" });
-    await callTool("edit", { path, old_text: "ababac", new_text: "X" }, ctx);
+    await callTool("edit", { expected_revision: await revision(ctx,path), path, old_text: "ababac", new_text: "X" }, ctx);
     expect(await view.read((await view.snapshot()).files[path])).toEqual(encode("abX"));
   });
 
   it("refuses a long repetitive anchor with the exact overlapping count and no upload", async () => {
     const { ctx, vault } = await build({ [path]: "a".repeat(MAX_READ_BYTES) });
     const anchor = "a".repeat(MAX_READ_BYTES / 4);
-    await expect(callTool("edit", { path, old_text: anchor, new_text: "b" }, ctx))
+    await expect(callTool("edit", { expected_revision: await revision(ctx,path), path, old_text: anchor, new_text: "b" }, ctx))
       .rejects.toThrow(`appears ${MAX_READ_BYTES - anchor.length + 1} times`);
     expect(vault.requests.every((r) => r.startsWith("GET "))).toBe(true);
   });
@@ -304,10 +308,11 @@ describe("sealed writes", () => {
 
   it("records an append, edit, move, delete and recreation in history before superseding them", async () => {
     const { writer, vault, view } = await build({});
-    const results = await Promise.all(writer.seal([
-      append,
-      { kind: "edit", path, oldText: "capture", newText: "revision" },
-    ]));
+    const results = await Promise.all(writer.seal([append]));
+    const captured = (await view.snapshot()).files[path];
+    results.push(await writer.seal([
+      { kind: "edit", path, oldText: "capture", newText: "revision", expectedRevision: await fileRevision(path,captured) },
+    ])[0]);
     // Read the committed edit before scheduling dependent destructive operations.
     const entry = (await view.snapshot()).files[path];
     results.push(...await Promise.all(writer.seal([
@@ -334,7 +339,7 @@ describe("sealed writes", () => {
   it("records a removal even when an append restores the same bytes", async () => {
     const { writer, vault, view } = await build({ [path]: "capture" });
     const [edited, restored] = await Promise.all(writer.seal([
-      { kind: "edit", path, oldText: "capture", newText: "" }, append,
+      { kind: "edit", path, oldText: "capture", newText: "", expectedRevision: await fileRevision(path,(await view.snapshot()).files[path]) }, append,
     ]));
     expect(vault.manifests.get(restored.head)?.parent).toBe(edited.head);
     vault.head = edited.head;
@@ -344,7 +349,7 @@ describe("sealed writes", () => {
   it("does not fail a saved capture when a dependent edit fails or stall the next window", async () => {
     const { writer } = await build({});
     const [saved, failed] = await Promise.allSettled(writer.seal([
-      append, { kind: "edit", path, oldText: "missing", newText: "revision" },
+      append, { kind: "edit", path, oldText: "missing", newText: "revision", expectedRevision: "0".repeat(64) },
     ]));
     expect(saved.status).toBe("fulfilled");
     expect(failed.status).toBe("rejected");
@@ -388,7 +393,7 @@ describe("instruction files", () => {
         ["append", { path, text: "extra" }],
         ["write", { ...target, content: "overwrite" }],
         ["write", { path: path.toUpperCase(), content: "alias" }],
-        ["edit", { path, old_text: "Keep", new_text: "Change" }],
+        
         ["edit", { ...edit, replace_all: true }],
         ["edit", { ...edit, old_text: body }],
         ["delete", target],
@@ -404,7 +409,7 @@ describe("instruction files", () => {
     const { ctx } = await build({ "note.md": "regular" });
     await callTool("write", { path: "AGENTS.md", content: "Rule" }, ctx);
     await expect(callTool("write", { path: "AGENTS.md", content: "another" }, ctx)).rejects.toThrow();
-    await callTool("edit", { path: "note.md", old_text: "regular", new_text: "ordinary" }, ctx);
+    await callTool("edit", { expected_revision: await revision(ctx,"note.md"), path: "note.md", old_text: "regular", new_text: "ordinary" }, ctx);
     await callTool("append", { path: "Agents.md.backup", text: "ok" }, ctx);
   });
 });

@@ -1,3 +1,4 @@
+import { appendOnce } from "./append-receipts";
 import { directScope, privatePath } from "./access";
 import { grants, type Action } from "./grants";
 /**
@@ -94,6 +95,14 @@ export class AgentState extends DurableObject<AgentEnv> {
 
   /** Runs one tool call. Called over RPC from the Worker's MCP layer. */
   async call(name: string, args: Record<string, unknown>): Promise<string> {
+    if (name === "append" && this.env.SYNC_WRITE_TOKEN) {
+      return appendOnce(this.ctx.storage, this.env.SYNC_URL, this.env.VAULT_MASTER_KEY,
+        args, () => this.#dispatch(name,args));
+    }
+    return this.#dispatch(name,args);
+  }
+
+  async #dispatch(name: string, args: Record<string, unknown>): Promise<string> {
     const allowed = directScope(name, args);
     if (allowed && this.env.MCP_OWNER_TOKEN) return this.#direct(name, args, allowed);
     // Fence even a cold start: an admin drop can run while the key is derived.

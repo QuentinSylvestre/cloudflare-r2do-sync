@@ -43,3 +43,20 @@ while the corresponding snapshots are retained.
 An explicit user request authorizes that change. Otherwise the agent must
 show the wording and get approval. The server enforces revision and operation
 checks. It cannot verify the conversation or judge the meaning of an edit.
+
+## Retrying changes
+
+Every edit requires expected_revision from read or stat. If an edit conflicts,
+reread the note and reconcile before submitting a new revision.
+
+Generate a fresh UUID for operation_id for each intended append. Retry with
+exactly the same ID, path and text. A confirmed replay does nothing, even if
+the note has since changed. Different payloads under the same ID are refused.
+If the result is pending or unclear, check the note and its history before
+deciding whether another append is needed. Never automatically issue a new ID
+after a timeout. Unconfirmed reservations are retained, including failed attempts.
+
+Receipts contain keyed digests and a completion flag. They persist without
+expiry in the agent's Durable Object, shared across its clients. Protection
+does not span separate agents, cleared storage, a change of sync URL or a
+vault key rotation.

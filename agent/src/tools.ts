@@ -244,15 +244,17 @@ export const TOOLS: ToolDescriptor[] = [
     name: "append",
     title: "Append to a note",
     description:
-      "Add to a note, creating it if missing." +
+      "Add to a note, creating it if missing. Reuse operation_id on retry." +
       INSTRUCTION_POLICY,
     inputSchema: {
       type: "object",
       properties: {
         path: str("Exact vault path. A new path creates the note — a typo makes a new note rather than failing."),
+        operation_id: { type:"string", pattern:"^[a-zA-Z0-9_-]{16,128}$",
+          description:"Generate a UUID per intended append. Keep the same ID, path and text for every retry." },
         text: str("Text to append. A newline is inserted first if the note does not end with one."),
       },
-      required: ["path", "text"],
+      required: ["path", "text", "operation_id"],
       additionalProperties: false,
     },
     annotations: WRITES(false),
@@ -261,13 +263,13 @@ export const TOOLS: ToolDescriptor[] = [
     name: "edit",
     title: "Edit a note",
     description:
-      "Replace one string in a note; fails unless it appears exactly once. Include enough context to make the match unique, or pass replace_all." +
+      "Edit with expected_revision; fails unless it appears exactly once. Include enough context to make the match unique, or pass replace_all." +
       INSTRUCTION_POLICY,
     inputSchema: {
       type: "object",
       properties: {
         path: str("Exact vault path."),
-        expected_revision: str("Optional revision from read or stat. If supplied, any file change blocks this edit."),
+        expected_revision: str("Required current revision from read or stat. On conflict reread and reconcile."),
         replace_all: {
           type: "boolean",
           description:
@@ -276,7 +278,7 @@ export const TOOLS: ToolDescriptor[] = [
         old_text: str("Exact text to replace. Pass `replace_all` for multiple occurrences."),
         new_text: str("Replacement text."),
       },
-      required: ["path", "old_text", "new_text"],
+      required: ["path", "old_text", "new_text", "expected_revision"],
       additionalProperties: false,
     },
     annotations: WRITES(true),
@@ -404,7 +406,7 @@ function writeOp(name: string, args: Record<string, unknown>): WriteOp {
     case "edit":
       return {
         kind: "edit",
-        expectedRevision: optionalRevision(args),
+        expectedRevision: requiredRevision(args),
         path: asString(args, "path"),
         oldText: asString(args, "old_text"),
         newText: asString(args, "new_text"),
