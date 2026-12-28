@@ -1,23 +1,7 @@
 /**
- * The search index: a plaintext mirror of the vault's text notes in the DO's SQLite.
- *
- * Phase 1's bounded scan fetches and decrypts blobs per question, which caps how much of a
- * real vault a single search can see (60 files / 2 MiB against ~820 blobs). This trades that
- * for one incremental catch-up per head move: diff the path map against what is indexed, fetch
- * only what changed, and answer every later query out of SQLite with no network at all.
- *
- * Two properties it must keep:
- *
- * - **Never load-bearing.** It is a cache of content that already exists in R2. `drop()`
- *   empties it and the next search rebuilds it; until then search falls back to the scan.
- *   Nothing is ever *only* here.
- * - **Bounded per call.** A first build over a large vault is hundreds of blob fetches, which
- *   is not a thing to attempt inside one request. Each catch-up does a chunk and records its
- *   progress, so an interrupted build resumes instead of restarting.
- *
- * It is a second, plaintext-shaped copy of note content on Cloudflare. That is a real cost,
- * and it is only acceptable because custody was already conceded when the master key became a
- * Worker secret — the same reasoning, applied once more, deliberately.
+ * SQLite holds only copies of encrypted sync blobs keyed by their ciphertext digest.
+ * The authenticated, policy-filtered manifest is always the source of paths and versions.
+ * The searchable projection, policy and scan cursor live only in this Durable Object.
  */
 import type { FileEntry } from "../../plugin/src/types";
 import {
@@ -30,7 +14,10 @@ import {
 } from "./search";
 
 /** All the index needs from the vault. Narrow on purpose: it reads bytes, nothing more. */
-export type BlobReader = { read(entry: FileEntry): Promise<Uint8Array> };
+export type BlobReader = {
+  read(entry: FileEntry): Promise<Uint8Array>;
+  readForIndex?(entry: FileEntry, cached?: Uint8Array): Promise<{ bytes: Uint8Array; cipher: Uint8Array }>;
+};
 
 /**
  * Notes read into one catch-up when nothing else is spending. Bounds the work, not the
@@ -54,6 +41,7 @@ export interface IndexKey {
 export interface IndexStatus {
   /** The head the index fully describes, or null while it is still catching up. */
   head: string | null;
+  /** Searchable paths in this isolate. A cold cache has no verified rows yet. */
   rows: number;
   /** Notes still to read before the index matches the current head. */
   pending: number;
@@ -69,110 +57,124 @@ export function optionalIndex<T>(operation: () => T): T | undefined {
   }
 }
 
+// Bound decoded text, path count and local decryption work independently of network reads.
+const MAX_TEXT_BYTES = 12 * 1024 * 1024;
+const MAX_NOTES = 4096;
+const RESTORE_CHUNK = 128;
+
 export class SearchIndex {
   readonly #sql: SqlStorage;
+  readonly #notes = new Map<string, { hash: string; text: string }>();
+  #policy: string | null = null;
+  #head: string | null = null;
+  #generation = 0;
+  #next = "";
+  #pending = 0;
 
   constructor(sql: SqlStorage) {
     this.#sql = sql;
-    this.#sql.exec("CREATE TABLE IF NOT EXISTS index_meta (k TEXT PRIMARY KEY, v TEXT)");
-    // Old rows may represent a failed read as empty content with a valid hash.
-    // They cannot be migrated by merely adding the folded text column.
-    if (this.#meta("format") !== "2") {
-      this.#sql.exec(`
-        DELETE FROM index_meta;
-        DROP TABLE IF EXISTS notes;
-        CREATE TABLE notes (
-          path TEXT PRIMARY KEY,
-          hash TEXT NOT NULL,
-          content TEXT NOT NULL,
-          folded TEXT NOT NULL
-        );
-      `);
-      this.#setMeta("format", "2");
-    }
+    // Legacy tables contain paths, plaintext, hashes and policy strings. Discard, never migrate.
+    sql.exec(`
+      DROP TABLE IF EXISTS notes;
+      DROP TABLE IF EXISTS index_meta;
+      CREATE TABLE IF NOT EXISTS search_cipher_v1 (id TEXT PRIMARY KEY, body BLOB NOT NULL);
+    `);
   }
 
-  #meta(key: string): string | null {
-    const row = this.#sql.exec<{ v: string }>("SELECT v FROM index_meta WHERE k = ?", key).toArray()[0];
-    return row?.v ?? null;
-  }
-
-  #setMeta(key: string, value: string | null): void {
-    if (value === null) this.#sql.exec("DELETE FROM index_meta WHERE k = ?", key);
-    else this.#sql.exec("INSERT OR REPLACE INTO index_meta (k, v) VALUES (?, ?)", key, value);
-  }
-
-  /** Forgets everything. The next search rebuilds; nothing is lost because nothing is only here. */
   drop(): void {
-    // Fence in-flight scans and invalidate the stamp before touching plaintext.
     this.beginSearch();
-    this.#sql.exec("DELETE FROM index_meta WHERE k NOT IN ('generation', 'format')");
-    this.#sql.exec("DELETE FROM notes");
+    this.#notes.clear();
+    this.#head = null;
+    this.#pending = 0;
+    this.#next = "";
+    this.#sql.exec("DELETE FROM search_cipher_v1");
   }
 
-  /**
-   * Claim before fetching the snapshot, not just before building: a drop or a newer
-   * search during the scan must supersede the old search too.
-   *
-   * A catch-up awaits blob fetches, and a Durable Object's input gate opens across them, so a
-   * second search can run its own catch-up meanwhile — under a policy that has since narrowed.
-   * Each build takes a new generation and writes only while it still holds the latest one, so
-   * an older build resuming after the newer one recorded its policy can neither insert a row the
-   * new policy excludes nor stamp the head.
-   */
+  // One SearchIndex per Durable Object. Awaited work must still own this generation
+  // before changing either cache. An isolate restart also ends its in-flight calls.
   beginSearch(): string {
-    const next = String(Number(this.#meta("generation") ?? "0") + 1);
-    this.#setMeta("generation", next);
-    return next;
+    return String(++this.#generation);
   }
 
   #holds(generation: string): boolean {
-    return this.#meta("generation") === generation;
+    return String(this.#generation) === generation;
   }
 
-  /**
-   * Drops every row unless it was built under exactly this policy.
-   *
-   * Rows from another policy are never *served* — `isCurrent` checks the policy too — but they
-   * are plaintext of notes the owner may just have excluded (or a redeploy denied), and they
-   * would otherwise sit here until a search happened to catch up past them. An index with rows
-   * and no recorded policy predates this record, so its policy is unknown and it goes too.
-   */
   retainPolicy(policy: string): void {
-    const stored = this.#meta("policy");
-    if (stored === policy) return;
-    this.drop();
-    this.#setMeta("policy", policy);
-  }
-
-  #rowCount(): number {
-    return this.#sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM notes").toArray()[0]?.n ?? 0;
+    if (this.#policy !== null && this.#policy !== policy) this.drop();
+    this.#policy = policy;
   }
 
   status(files?: Record<string, FileEntry>): IndexStatus {
-    const rows = this.#rowCount();
-    const pending = files === undefined ? Number(this.#meta("pending") ?? 0) : this.#outstanding(files).length;
-    return { head: this.#meta("head"), rows, pending };
+    const pending = files === undefined ? this.#pending : this.#outstanding(files).length;
+    return { head: this.#head, rows: this.#notes.size, pending };
   }
 
-  /** Paths whose indexed content is missing or stale for this snapshot. */
   #outstanding(files: Record<string, FileEntry>): string[] {
-    const indexed = new Map(
-      this.#sql.exec<{ path: string; hash: string }>("SELECT path, hash FROM notes").toArray().map((r) => [r.path, r.hash])
-    );
     return Object.keys(files)
-      .filter((path) => indexable(path, files[path]))
-      .filter((path) => indexed.get(path) !== files[path].h)
+      .filter(path => indexable(path, files[path]) && this.#notes.get(path)?.hash !== files[path].h)
       .sort((a, b) => files[b].mtime - files[a].mtime || a.localeCompare(b));
   }
 
-  /**
-   * Brings the index closer to `files`, doing at most `INDEX_CHUNK` reads.
-   *
-   * Returns whether the index now fully describes that snapshot. `head` is stamped only on
-   * completion, so a half-built index never claims to be current — which is what lets `search`
-   * decide honestly between using it and falling back.
-   */
+  // Reconcile only against currently visible entries. Never discover a path from SQLite.
+  #prepare(files: Record<string, FileEntry>): Set<string> | null {
+    let bytes = 0;
+    let count = 0;
+    const live = new Set<string>();
+    for (const [path, entry] of Object.entries(files)) {
+      if (!indexable(path, entry)) continue;
+      bytes += entry.size;
+      if (++count > MAX_NOTES || bytes > MAX_TEXT_BYTES) {
+        this.drop();
+        this.#pending = this.#outstanding(files).length;
+        return null;
+      }
+      if (entry.c) live.add(entry.c);
+    }
+    for (const [path, row] of this.#notes) {
+      const entry = files[path];
+      if (!entry || !indexable(path, entry) || row.hash !== entry.h) this.#notes.delete(path);
+    }
+    const stored = new Set<string>();
+    for (const { id } of this.#sql.exec<{ id: string }>("SELECT id FROM search_cipher_v1").toArray()) {
+      if (live.has(id)) stored.add(id);
+      else this.#sql.exec("DELETE FROM search_cipher_v1 WHERE id = ?", id);
+    }
+    return stored;
+  }
+
+  /** Rehydrate from local ciphertext before paying for a remote scan. */
+  async restore(view: BlobReader, key: IndexKey, files: Record<string, FileEntry>, generation: string): Promise<void> {
+    if (!this.#holds(generation) || this.isCurrent(key)) return;
+    // A policy change drops the old generation. Let the caller fall back until
+    // the next request rather than resuming work fenced by that drop.
+    this.retainPolicy(key.policy);
+    if (!this.#holds(generation)) return;
+    this.#head = null;
+    const stored = this.#prepare(files);
+    if (!stored || !view.readForIndex) return;
+    const outstanding = this.#outstanding(files);
+    this.#pending = outstanding.length;
+    let remaining = RESTORE_CHUNK;
+    for (const path of outstanding) {
+      const entry = files[path];
+      if (!entry.c || !stored.has(entry.c)) continue;
+      if (remaining-- === 0) break;
+      const row = this.#sql.exec<{ body: ArrayBuffer }>(
+        "SELECT body FROM search_cipher_v1 WHERE id = ? AND length(body) = ?", entry.c, entry.size + 16
+      ).toArray()[0];
+      const data = row && await view.readForIndex(entry, new Uint8Array(row.body)).catch(() => null);
+      if (!this.#holds(generation)) return;
+      if (!data) {
+        this.#sql.exec("DELETE FROM search_cipher_v1 WHERE id = ?", entry.c);
+        continue;
+      }
+      this.#notes.set(path, { hash: entry.h, text: new TextDecoder().decode(data.bytes) });
+      this.#pending--;
+    }
+    if (this.#pending === 0) this.#head = key.head;
+  }
+
   async catchUp(
     view: BlobReader,
     key: IndexKey,
@@ -182,94 +184,54 @@ export class SearchIndex {
     if (opts.generation !== undefined && !this.#holds(opts.generation)) return false;
     this.retainPolicy(key.policy);
     const generation = this.beginSearch();
-    this.#setMeta("head", null);
-    const budget = Math.max(0, Math.min(opts.budget ?? INDEX_CHUNK, INDEX_CHUNK));
-    const live = new Set(Object.keys(files).filter((p) => indexable(p, files[p])));
-    for (const row of this.#sql.exec<{ path: string }>("SELECT path FROM notes").toArray()) {
-      if (!live.has(row.path)) this.#sql.exec("DELETE FROM notes WHERE path = ?", row.path);
-    }
-
+    this.#head = null;
+    const stored = this.#prepare(files);
+    if (!stored) return false;
     const outstanding = this.#outstanding(files);
-    let pending = outstanding.length;
-    this.#setMeta("pending", String(pending));
-    // Rotate past failures, even a whole chunk of them. No placeholder row:
-    // a failed read must still be outstanding on the next lap, even at the same head.
-    const start = Math.max(0, outstanding.indexOf(this.#meta("next") ?? ""));
-    const count = Math.min(pending, budget);
+    this.#pending = outstanding.length;
+    const missing = outstanding.filter(path => !stored.has(files[path].c ?? ""));
+    const start = Math.max(0, missing.indexOf(this.#next));
+    const count = Math.min(missing.length, opts.budget ?? INDEX_CHUNK, INDEX_CHUNK);
     for (let i = 0; i < count; i++) {
-      const path = outstanding[(start + i) % outstanding.length];
-      const bytes = await view.read(files[path]).catch(() => null);
+      const path = missing[(start + i) % missing.length];
+      const entry = files[path];
+      const data = entry.c && view.readForIndex
+        ? await view.readForIndex(entry).catch(() => null)
+        : await view.read(entry).then(bytes => ({ bytes, cipher: undefined })).catch(() => null);
       if (!this.#holds(generation)) return false;
-      if (bytes === null) continue;
-      const text = new TextDecoder().decode(bytes);
-      this.#sql.exec(
-        "INSERT OR REPLACE INTO notes (path, hash, content, folded) VALUES (?, ?, ?, ?)",
-        path, files[path].h, text, fold(text)
-      );
-      this.#setMeta("pending", String(--pending));
+      if (!data || data.bytes.byteLength > MAX_FILE_BYTES) continue;
+      if (data.cipher && entry.c && !stored.has(entry.c)) {
+        this.#sql.exec("INSERT OR REPLACE INTO search_cipher_v1 (id, body) VALUES (?, ?)", entry.c, data.cipher);
+        stored.add(entry.c);
+      }
+      this.#notes.set(path, { hash: entry.h, text: new TextDecoder().decode(data.bytes) });
+      this.#pending--;
     }
-    this.#setMeta("next", count < outstanding.length ? outstanding[(start + count) % outstanding.length] : null);
-    if (pending === 0) this.#setMeta("head", key.head);
-    return pending === 0;
+    this.#next = count < missing.length ? missing[(start + count) % missing.length] : "";
+    if (this.#pending === 0) this.#head = key.head;
+    return this.#pending === 0;
   }
 
-  /**
-   * True when the index describes exactly this snapshot *under this policy*.
-   *
-   * The key is head **and** policy fingerprint, never the head alone: excluding a folder
-   * changes which notes may be searched without moving the head, and an index keyed on the
-   * head would go on answering with rows the owner has just put out of scope.
-   */
   isCurrent(key: IndexKey): boolean {
-    return this.#meta("policy") === key.policy && this.#meta("head") === key.head;
+    return this.#policy === key.policy && this.#head === key.head;
   }
 
-  /**
-   * Answers a query out of SQLite. No network, no decryption, whole vault.
-   *
-   * `LIKE` rather than FTS5: it is a substring contract, which is what the tool promises and
-   * what a token-based index would quietly change. The scan is in-process over content already
-   * in memory-mapped storage, so it costs a fraction of one blob fetch.
-   */
   query(plan: SearchPlan): SearchResult {
-    // SQLite LIKE folds ASCII only. Fold both sides in JavaScript and recheck each
-    // line with the scan predicate. Stream the cursor instead of buffering the vault.
-    const rows = this.#sql.exec<{ path: string; content: string }>(
-      "SELECT path, content FROM notes WHERE folded LIKE ? ESCAPE '\\' ORDER BY path",
-      `%${escapeLike(fold(plan.query))}%`
-    );
+    const paths = [...this.#notes.keys()].filter(path => plan.includes(path)).sort();
     const hits: SearchHit[] = [];
-    let stoppedAt: string | undefined;
-    for (const row of rows) {
-      if (!plan.includes(row.path)) continue;
-      if (collectLines(plan, hits, row.path, row.content)) {
-        stoppedAt = row.path;
+    let scanned = 0;
+    let more = false;
+    for (const path of paths) {
+      scanned++;
+      if (collectLines(plan, hits, path, this.#notes.get(path)!.text)) {
+        more = true;
         break;
       }
     }
-    // LIKE also searched nonmatching notes up to the cutoff. Count paths in
-    // the same SQLite order, without reading any more note bodies.
-    let candidates = 0;
-    let scanned = 0;
-    for (const { path } of this.#sql.exec<{ path: string }>("SELECT path FROM notes ORDER BY path")) {
-      if (!plan.includes(path)) continue;
-      candidates++;
-      if (path === stoppedAt) scanned = candidates;
-    }
-    const more = stoppedAt !== undefined;
-    return { hits, scanned: more ? scanned : candidates, spent: 0, candidates, more, source: "index" };
+    return { hits, scanned, spent: 0, candidates: paths.length, more, source: "index" };
   }
 }
 
-// LIKE stops at NUL. A collision here is harmless: collectLines checks the original.
-const fold = (text: string) => text.toLowerCase().replaceAll("\0", "\uFFFD");
-
-/** Text, and small enough to be worth holding. Mirrors what the bounded scan would look at. */
 function indexable(path: string, entry: FileEntry): boolean {
   return isProbablyText(path) && entry.size <= MAX_FILE_BYTES;
-}
-
-/** `%` and `_` are wildcards in LIKE; a query containing them must still mean itself. */
-function escapeLike(value: string): string {
-  return value.replace(/[\\%_]/g, (c) => `\\${c}`);
 }

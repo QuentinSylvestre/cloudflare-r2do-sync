@@ -493,6 +493,17 @@ export class VaultView {
     return plain;
   }
 
+  /** Only authenticated, already-encrypted sync blobs may enter the persistent cache. */
+  async readForIndex(entry: FileEntry, cached?: Uint8Array): Promise<{ bytes: Uint8Array; cipher: Uint8Array }> {
+    if (!entry.c || entry.size > MAX_READ_BYTES) throw new VaultError("Invalid encrypted cache entry");
+    const cipher = cached ?? await this.#api.getBlob(entry.c);
+    if (cipher.byteLength !== entry.size + 16 || await sha256Hex(cipher) !== entry.c) {
+      throw new VaultError("Invalid encrypted cache blob");
+    }
+    const bytes = await this.#crypto.decryptBlob(entry.h, cipher);
+    return { bytes, cipher };
+  }
+
   /**
    * Uploads one file's bytes, returning the ciphertext hash the entry must carry as `c` (or
    * `undefined` for a plaintext vault, where the blob key is the plaintext hash).

@@ -197,13 +197,7 @@ describe("search index", () => {
       index.retainPolicy("P2");
       expect(index.status()).toEqual({ head: null, rows: 0, pending: 0 });
 
-      // Rows left by an index that recorded no policy (the joined-key format) are of unknown
-      // policy, so they go too.
-      sql.exec("DELETE FROM index_meta WHERE k = 'policy'");
-      sql.exec("INSERT INTO notes (path, hash, content, folded) VALUES ('old.md', 'h9', 'legacy', 'legacy')");
-      sql.exec("INSERT INTO index_meta (k, v) VALUES ('head', 'HEAD1|P2')");
-      index.retainPolicy("P2");
-      expect(index.status().rows).toBe(0);
+      expect(sql.exec("SELECT id FROM search_cipher_v1").toArray()).toEqual([]);
     });
   });
 
@@ -286,10 +280,10 @@ describe("search index", () => {
     });
   });
 
-  it("discards legacy rows and remembers pending work across a restart", async () => {
+  it("drops legacy plaintext and its metadata on initialization", async () => {
     await withIndex(async (_, sql) => {
       sql.exec(`
-        DROP TABLE notes;
+        CREATE TABLE index_meta (k TEXT PRIMARY KEY, v TEXT);
         CREATE TABLE notes (path TEXT PRIMARY KEY, hash TEXT NOT NULL, content TEXT NOT NULL);
         INSERT INTO notes VALUES ('a.md', 'h1', '');
         DELETE FROM index_meta;
@@ -297,9 +291,18 @@ describe("search index", () => {
       `);
       const fresh = new SearchIndex(sql);
       expect(fresh.isCurrent(k("old"))).toBe(false);
-      const files = { "a.md": entry("h1"), "b.md": entry("h2") };
-      await fresh.catchUp(reader({ h1: "one" }), k("old"), files, { budget: 1 });
-      expect(new SearchIndex(sql).status()).toEqual({ head: null, rows: 1, pending: 1 });
+      expect(sql.exec("SELECT name FROM sqlite_master WHERE name IN ('notes','index_meta')").toArray()).toEqual([]);
+    });
+  });
+
+  it("leaves oversized working sets to the bounded scan without fetching blobs", async () => {
+    await withIndex(async index => {
+      const files = Object.fromEntries(Array.from({ length: 25 }, (_, i) =>
+        [`n${i}.md`, entry(String(i), { size: 512 * 1024 })]));
+      const blobs = reader({});
+      expect(await index.catchUp(blobs, k("big"), files)).toBe(false);
+      expect(blobs.reads).toEqual([]);
+      expect(index.status()).toEqual({ rows: 0, pending: 25, head: null });
     });
   });
 

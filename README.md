@@ -131,6 +131,24 @@ Worker never sees. It decrypts your notes to answer, so whatever it reads reache
 provider as plaintext. "The server cannot read your notes" does not extend to this one — that is
 the point of it being separate and opt-in.
 
+### Search cache in this fork
+
+The agent stores copies of encrypted sync blobs in Durable Object SQLite under their
+ciphertext digests. Blob sizes and equality remain visible. Note text, paths, policy
+strings and the search cursor stay in memory. This protects a copy of the cache on its
+own. The running Worker still holds the vault key.
+
+Every search checks the sync head and current policy. On restart, the agent uses the
+visible manifest to select and authenticate cached blobs before searching. It restores
+up to 128 paths per search and downloads up to 25 missing entries within the shared
+fetch budget. A warm substring search needs no file downloads. Regex searches, cache
+failures and incomplete builds use the bounded scan and report gaps in coverage.
+
+The working set is limited to 4,096 eligible files and 12 MiB of source text, with a
+512 KiB per-file ceiling. Larger working sets use the bounded scan. Admin status counts
+verified in-memory rows. On initialization the cache discards the old plaintext tables.
+Dropping tables or clearing the cache does not erase historical database backups.
+
 ### Deploy it
 
 ```bash
