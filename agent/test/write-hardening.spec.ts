@@ -9,7 +9,7 @@ import { describe, it, expect } from "vitest";
 import { SyncApi } from "../../plugin/src/api";
 import { callTool, type ToolContext } from "../src/tools";
 import { MAX_READ_BYTES, VaultView } from "../src/vault";
-import { VaultWriter } from "../src/write";
+import { fileRevision, VaultWriter } from "../src/write";
 import { fakeVault, policyDoc, seed, testCrypto } from "./helpers";
 
 async function build(notes: Record<string, string | Uint8Array>, policy?: Record<string, unknown>, deny?: string) {
@@ -93,8 +93,8 @@ describe("prototype-named vault paths are ordinary absent paths", () => {
   it("treats __proto__/constructor/toString as absent, not as entries", async () => {
     const { ctx } = await build({ "Welcome.md": "hi\n" });
     for (const p of ["constructor", "toString", "valueOf"]) {
-      await expect(callTool("delete", { path: p }, ctx)).rejects.toThrow(/does not exist/);
-      await expect(callTool("move", { from: p, to: "X.md" }, ctx)).rejects.toThrow(/does not exist/);
+      await expect(callTool("delete", { expected_revision: "0".repeat(64), path: p }, ctx)).rejects.toThrow(/does not exist/);
+      await expect(callTool("move", { expected_revision: "0".repeat(64), from: p, to: "X.md" }, ctx)).rejects.toThrow(/does not exist/);
     }
   });
 });
@@ -125,7 +125,8 @@ describe("policy changing under a CAS retry", () => {
 
     // Specifically the scope refusal: the retry must judge against the policy that is live
     // now, not the one captured before the first attempt.
-    await expect(writer.seal([{ kind: "delete", path: "Secret.md" }])[0]).rejects.toThrow(
+    const expectedRevision = await fileRevision("Secret.md", (await view.snapshot()).files["Secret.md"]);
+    await expect(writer.seal([{ kind: "delete", path: "Secret.md", expectedRevision }])[0]).rejects.toThrow(
       /outside what this vault syncs/
     );
 
@@ -196,9 +197,9 @@ describe("write gates ignore case; reads do not", () => {
     { tool: "append", args: { path: `${dir}/new.md`, text: "x\n" } },
     { tool: "append", args: { path: `${dir}/old.md`, text: "x\n" } },
     { tool: "edit", args: { path: `${dir}/old.md`, old_text: "legacy", new_text: "changed" } },
-    { tool: "delete", args: { path: `${dir}/old.md` } },
-    { tool: "move", args: { from: `${dir}/old.md`, to: "Moved.md" } },
-    { tool: "move", args: { from: "Welcome.md", to: `${dir.toUpperCase()}/Welcome.md` } },
+    { tool: "delete", args: { expected_revision: "0".repeat(64), path: `${dir}/old.md` } },
+    { tool: "move", args: { expected_revision: "0".repeat(64), from: `${dir}/old.md`, to: "Moved.md" } },
+    { tool: "move", args: { expected_revision: "0".repeat(64), from: "Welcome.md", to: `${dir.toUpperCase()}/Welcome.md` } },
   ];
 
   for (const [label, setup, refusal] of [
@@ -306,10 +307,14 @@ describe("sealed writes", () => {
     const results = await Promise.all(writer.seal([
       append,
       { kind: "edit", path, oldText: "capture", newText: "revision" },
-      { kind: "move", from: path, to: "moved.md" },
-      { kind: "delete", path: "moved.md" },
-      { kind: "append", path: "moved.md", text: "new" },
     ]));
+    // Read the committed edit before scheduling dependent destructive operations.
+    const entry = (await view.snapshot()).files[path];
+    results.push(...await Promise.all(writer.seal([
+      { kind: "move", from: path, to: "moved.md", expectedRevision: await fileRevision(path, entry) },
+      { kind: "delete", path: "moved.md", expectedRevision: await fileRevision("moved.md", entry) },
+      { kind: "append", path: "moved.md", text: "new" },
+    ])));
     expect(results.map((r) => r.head)).toEqual([...vault.manifests.keys()].slice(1));
     const history = [];
     for (const { head } of results) {

@@ -191,20 +191,25 @@ and re-add the connector.
 
 ### What it can do
 
-Read-only gives `search`, `read`, `list` and `recent`. Writable adds `append`, `edit`, `write`, `delete`
-and `move` on a second, separately revocable credential.
+Read-only gives `search`, `read`, `list`, `recent` and `stat`. Writable adds `append`, `edit`,
+`write`, `delete` and `move` on a second, separately revocable credential.
 
-The write tools behave like a file system with no blind overwrite: `append` adds to a note and
-creates it if missing, and `edit` replaces one exact string it quotes, so it fails if that text
-changed. In this fork, `write(path, content)` creates only. To replace a text note, read all
-pages at the same revision and supply that value as `expected_revision` with the complete new
-text. The server checks the path and file version on every commit attempt. After a conflict,
-reread and reconcile before retrying. Never delete first to bypass this check. The revision
-identifies file state, so restoring identical bytes and metadata can restore the same token.
-This guard covers `write` only. `delete` asks for no confirmation, and folders come and go with the notes in
-them. **Your undo is snapshot history**, so the retention window is what a mistake costs, and
-recovery is done from the plugin — the assistant cannot do it for you. `move` is the exception
-to the plain-`rm` reading: it refuses to land on a path that already exists.
+Use `stat(path)` to inspect a note or attachment without downloading the blob. It returns
+the path, size in bytes and modification time in Unix milliseconds. On writable connections,
+`stat` and text `read` also return the same path-specific revision for a given file state.
+
+| Tool | How to use `expected_revision` |
+| --- | --- |
+| `write` | Omit to create only. To replace, review all pages at one revision and pass it with the complete text. |
+| `move` | Supply the source revision. The destination must be free. |
+| `delete` | Supply the file revision. Deletion needs no further server confirmation. |
+| `edit` | Supply it to guard the entire file. Omit it to allow unrelated changes if the text still matches. |
+| `append` | No revision needed. Adds to the latest text or creates a missing file. |
+
+Each commit attempt rechecks the supplied revision. A conflict means you should review the
+current file and reconcile changes before retrying. Never refresh a token blindly. Restoring
+the same path, bytes and metadata can restore the same token. Recovery depends on retained
+snapshot history in the plugin.
 
 Dates it reports are your vault's, not the server's — the deploy records your machine's timezone,
 so "yesterday" means what you mean.
