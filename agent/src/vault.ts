@@ -251,6 +251,7 @@ export class VaultView {
     configDir?: string;
     /** Glob list, same syntax as the policy's `excludes`. Absent means no rule. */
     deny?: string;
+    restrict?: (path:string)=>boolean;
     /** Durable facts about this vault. Absent (tests, tools) means nothing is remembered. */
     marks?: VaultMarks | null;
   }) {
@@ -264,7 +265,7 @@ export class VaultView {
     // nothing. The write path already normalises for the same reason.
     const globs = denyGlobs(opts.deny).map(nfc);
     const match = makeExcluder(globs);
-    this.#denied = (path) => match(nfc(path));
+    this.#denied = (path) => !!opts.restrict?.(path) || match(nfc(path));
     this.#deniedIgnoringCase = foldedExcluder(globs);
     this.#denyMark = globs.join("\u0000");
     this.#marks = opts.marks ?? null;

@@ -6,6 +6,7 @@
  * and revoking one token kills the whole feature, and a bug in MCP handling cannot reach
  * commit serialisation.
  */
+import { sensitiveRoots, page, requestAccess, type Session } from "./access";
 import { handleMcp } from "./mcp";
 import { handleOAuth, unauthorized, withCors, CORS } from "./oauth";
 import { owner, registry, digest } from "./grants";
@@ -23,6 +24,8 @@ export default {
     // would otherwise 404. They are unauthenticated by necessity: a client discovers where to
     // sign in *because* it has no credential yet. Nothing here hands anything over without
     // the bearer being typed into the consent screen. Returns null for every other path.
+    if(env.MCP_OWNER_TOKEN && sensitiveRoots.length && /^\/access\/[a-f0-9]{64}$/.test(url.pathname)) return page(request,env);
+    let session: Session | undefined;
     const oauth = await handleOAuth(request, env);
     if (oauth !== null) return oauth;
 
@@ -65,7 +68,10 @@ export default {
     if (isolated && url.pathname === "/mcp") {
       if (!/^[a-f0-9]{64}$/.test(presented)) return unauthorized(request);
       const db=await registry(env,url.origin);
-      if (!await db.grant({op:"check",access:await digest(presented)})) return unauthorized(request);
+      const access=await digest(presented);
+      const id=await db.grant({op:"check",access});
+      if(typeof id!=="string") return unauthorized(request);
+      session={origin:url.origin,id,access};
     } else if (!tokensMatch(presented,key)) return unauthorized(request);
 
     // One instance, so the decrypted path map is shared across a burst and writes serialise.
@@ -83,7 +89,9 @@ export default {
     }
 
     return withCors(await handleMcp(request, {
-      call: (name, args) => state.call(name, args),
+      allowRequests: !!session && sensitiveRoots.length>0,
+      call: (name, args) => name==="request_access" && session
+        ? requestAccess(env,session,args) : state.call(name,args,session),
       writable: () => state.writable(),
       instructions: () => state.instructions(),
       timezone: resolveZone(env.AGENT_TZ),

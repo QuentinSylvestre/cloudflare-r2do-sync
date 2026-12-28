@@ -199,7 +199,9 @@ export class VaultWriter {
   readonly #device: string;
   readonly #configDir: string;
 
-  constructor(opts: { view: VaultView; device: string; configDir?: string }) {
+  readonly #authorize?: ()=>Promise<void>;
+  constructor(opts: { view: VaultView; device: string; configDir?: string; authorize?:()=>Promise<void> }) {
+    this.#authorize=opts.authorize;
     this.#view = opts.view;
     this.#device = opts.device;
     // Falls back to the view's, never to a literal: two objects disagreeing about which
@@ -331,6 +333,7 @@ export class VaultWriter {
       });
 
       try {
+        await this.#authorize?.();
         const head = await this.#view.commit(manifest, snapshot.head);
         return { head, applied };
       } catch (error) {
