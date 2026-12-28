@@ -80,7 +80,7 @@ describe("tool surface", () => {
     const contracts: Record<string, RegExp> = {
       search: /Substring by default, or pass `regex: true`/,
       read: /Line numbers are display only/,
-      // The create path as well as the add path: there is no `write` (owner, 2026-11-03).
+      write: /Create only by default.*expected_revision from read/,
       append: /^Add to a note, creating it if missing\./,
       list: /List note paths, sizes and times/,
       edit: /fails unless it appears exactly once/,
@@ -144,8 +144,7 @@ describe("read tools", () => {
     expect(out).toContain("Gyokuro wants 60C water.");
     expect(out).toMatch(/^Projects\/Tea\.md \(\d+ lines\)/);
     expect(out).toContain("1  # Tea");
-    // Filesystem semantics: nothing on this surface asks the model to reason about versions
-    // or snapshots, so neither the content hash nor the head may leak back into a result.
+    // A file revision exposes neither the raw content hash nor the head.
     expect(out).not.toMatch(/hash|head at/);
   });
 
@@ -365,26 +364,88 @@ describe("write tools", () => {
     ).rejects.toThrow(/appears 2 times/);
   });
 
-  // Owner, 2026-11-03: "no write. Use append as write". Nothing on the surface can overwrite a
-  // note in one call; `append` is how a note is created. Pinned so a whole-note overwrite does
-  // not quietly come back under its old name.
-  it("has no write tool, and a call naming it is refused and commits nothing", async () => {
+  it("refuses blind replacement without committing", async () => {
     const { ctx, vault, view } = await context();
-    expect(TOOLS.map((t) => t.name)).not.toContain("write");
+    expect(TOOLS.map((t) => t.name)).toContain("write");
     const head = vault.head;
     const manifests = vault.manifests.size;
     await expect(
       callTool("write", { path: "Welcome.md", content: "replaced\n" }, ctx)
-    ).rejects.toThrow(/unknown tool "write"/);
+    ).rejects.toThrow(/already exists/);
     expect(vault.head).toBe(head);
     expect(vault.manifests.size).toBe(manifests);
     const snap = await view.snapshot({ fresh: true });
     expect(new TextDecoder().decode(await view.read(snap.files["Welcome.md"]))).toContain("# Welcome");
   });
 
-  // Replacing a note is two explicit steps, never one. The schema stays hash-free, as it was
-  // under filesystem semantics (2026-08-31).
-  it("replaces a note only as delete then append", async () => {
+  async function revision(ctx: ToolContext, path: string) {
+    const read = await callTool("read", { path }, ctx);
+    const token = /^revision: ([a-f0-9]{64})$/m.exec(read)?.[1];
+    if (!token) throw new Error("Missing revision");
+    return token;
+  }
+
+  it("creates, replaces once and rejects a stale version", async () => {
+    const { ctx, vault } = await context();
+    const path = "New.md";
+    await callTool("write", { path, content: "first" }, ctx);
+    const expected_revision = await revision(ctx, path);
+    await callTool("append", { path: "Other.md", text: "unrelated" }, ctx);
+    const input = { path, content: "second", expected_revision };
+    await expect(callTool("write", input, ctx)).resolves.toContain("replaced");
+    const head = vault.head;
+    await expect(callTool("write", { ...input, content: "stale" }, ctx)).rejects.toThrow(/Revision conflict/);
+    expect(vault.head).toBe(head);
+    expect(await callTool("read", { path }, ctx)).toContain("1  second");
+  });
+
+  it("binds revisions to paths, even for identical entries", async () => {
+    const { ctx } = await context();
+    const expected_revision = await revision(ctx, "Welcome.md");
+    await callTool("move", { from: "Welcome.md", to: "Moved.md" }, ctx);
+    for (const path of ["Moved.md", "Welcome.md"]) {
+      await expect(callTool("write", { path, content: "oops", expected_revision }, ctx))
+        .rejects.toThrow(/Revision conflict/);
+    }
+  });
+
+  for (const create of [true, false]) {
+    it(`checks ${create ? "creation" : "replacement"} again after a competing device wins CAS`, async () => {
+      const { ctx, vault, crypto } = await context();
+      const path = create ? "New.md" : "Welcome.md";
+      const guard = create ? {} : { expected_revision: await revision(ctx, path) };
+      let winner: string | null = null;
+      vault.before = async (url) => {
+        if (url !== "/api/commit") return;
+        vault.before = undefined;
+        winner = await seed(vault, crypto, { ...NOTES, [path]: "device version" });
+      };
+      await expect(callTool("write", { path, content: "agent version", ...guard }, ctx))
+        .rejects.toThrow(create ? /already exists/ : /Revision conflict/);
+      expect(vault.head).toBe(winner);
+      expect(await callTool("read", { path }, ctx)).toContain("device version");
+    });
+  }
+
+  it("rejects invalid preconditions and non-text content before creating", async () => {
+    const { ctx, vault } = await context();
+    const head = vault.head;
+    const path = "New.md";
+    for (const expected_revision of [null, "", "bad", 0]) {
+      await expect(callTool("write", { path, content: "x", expected_revision }, ctx)).rejects.toThrow(/expected_revision/);
+    }
+    await expect(callTool("write", { path, content: "a\0b" }, ctx)).rejects.toThrow(/NUL/);
+    expect(vault.head).toBe(head);
+  });
+
+  it("keeps read-only deployments free of revisions and refuses write", async () => {
+    const { ctx } = await context({ writable: false });
+    const path = "Welcome.md";
+    expect(await callTool("read", { path }, ctx)).not.toContain("revision:");
+    await expect(callTool("write", { path, content: "x" }, ctx)).rejects.toThrow(/read-only/);
+  });
+
+  it("still allows an explicit deletion followed by recreation", async () => {
     const { ctx, view } = await context();
     expect(await callTool("delete", { path: "Welcome.md" }, ctx)).toContain("deleted Welcome.md");
     expect(await callTool("append", { path: "Welcome.md", text: "replaced\n" }, ctx)).toContain(

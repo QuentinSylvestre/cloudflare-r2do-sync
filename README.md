@@ -191,13 +191,17 @@ and re-add the connector.
 
 ### What it can do
 
-Read-only gives `search`, `read`, `list` and `recent`. Writable adds `append`, `edit`, `delete`
+Read-only gives `search`, `read`, `list` and `recent`. Writable adds `append`, `edit`, `write`, `delete`
 and `move` on a second, separately revocable credential.
 
 The write tools behave like a file system with no blind overwrite: `append` adds to a note and
 creates it if missing, and `edit` replaces one exact string it quotes, so it fails if that text
-changed. Replacing a whole note is `delete` then `append` (or an `edit` quoting the note's entire
-current text). `delete` asks for no confirmation, and folders come and go with the notes in
+changed. In this fork, `write(path, content)` creates only. To replace a text note, read all
+pages at the same revision and supply that value as `expected_revision` with the complete new
+text. The server checks the path and file version on every commit attempt. After a conflict,
+reread and reconcile before retrying. Never delete first to bypass this check. The revision
+identifies file state, so restoring identical bytes and metadata can restore the same token.
+This guard covers `write` only. `delete` asks for no confirmation, and folders come and go with the notes in
 them. **Your undo is snapshot history**, so the retention window is what a mistake costs, and
 recovery is done from the plugin — the assistant cannot do it for you. `move` is the exception
 to the plain-`rm` reading: it refuses to land on a path that already exists.

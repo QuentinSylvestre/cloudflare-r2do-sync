@@ -19,7 +19,7 @@ import { optionalIndex, type SearchIndex } from "./index-store";
 import { BLOB_BUDGET, CONTEXT_DEFAULT, CONTEXT_MAX, isProbablyText, MAX_FILE_BYTES, prepareSearch, search } from "./search";
 import { daysBefore, formatDay, formatMinute, civilIn, localMidnight, parseBound, UTC, weekdayOf } from "./tz";
 import { VaultError, type VaultView } from "./vault";
-import type { WriteOp } from "./write";
+import { fileRevision, type WriteOp } from "./write";
 
 export interface ToolContext {
   view: VaultView;
@@ -108,7 +108,7 @@ const AGENT_NOTE_POINTER =
  * Ordered by how often a tool is reached for, and every contract inside 80 characters.
  *
  * **The order** is orientation first (`search`, `recent`, `read`, `list`), then mutation by
- * blast radius (`append`, `edit`, `move`, `delete`). Frequency is not the criterion —
+ * blast radius (`append`, `edit`, `write`, `move`, `delete`). Frequency is not the criterion —
  * first-glance value is: `recent` answers "what has this person been working on", which is the
  * question that comes *before* knowing what to search for, while `delete`/`move`/`append` are
  * reached for only once the model already knows what it is doing.
@@ -178,7 +178,7 @@ export const TOOLS: ToolDescriptor[] = [
     name: "read",
     title: "Read a note",
     description:
-      "Line numbers are display only. Pass offset and limit for sections." +
+      "Line numbers are display only. Use the revision for write. Pass offset and limit for sections." +
       AGENT_NOTE_POINTER,
     inputSchema: {
       type: "object",
@@ -224,8 +224,6 @@ export const TOOLS: ToolDescriptor[] = [
   {
     name: "append",
     title: "Append to a note",
-    // The create path as well as the add path (owner, 2026-11-03: "no write. Use append as
-    // write"). Replacing a note is `delete` then `append`; nothing here overwrites in one call.
     description:
       "Add to a note, creating it if missing." +
       AGENT_NOTE_POINTER,
@@ -259,6 +257,24 @@ export const TOOLS: ToolDescriptor[] = [
         new_text: str("Replacement text."),
       },
       required: ["path", "old_text", "new_text"],
+      additionalProperties: false,
+    },
+    annotations: WRITES(true),
+  },
+  {
+    name: "write",
+    title: "Create or replace a note",
+    description:
+      "Create only by default. Replacing requires expected_revision from read." +
+      AGENT_NOTE_POINTER,
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: str("Exact vault path."),
+        content: str("Full new text without display line numbers. Review all pages before replacing."),
+        expected_revision: str("Omit for creation. For replacement copy the revision from read for this path. On conflict reread and reconcile."),
+      },
+      required: ["path", "content"],
       additionalProperties: false,
     },
     annotations: WRITES(true),
@@ -345,6 +361,14 @@ const asBool = (args: Record<string, unknown>, key: string): boolean => {
 /** Builds the write op for a tool call, so the dispatch stays one line per tool. */
 function writeOp(name: string, args: Record<string, unknown>): WriteOp {
   switch (name) {
+    case "write": {
+      const expectedRevision = Object.hasOwn(args, "expected_revision")
+        ? asString(args, "expected_revision") : undefined;
+      if (expectedRevision !== undefined && !/^[a-f0-9]{64}$/.test(expectedRevision)) {
+        throw new VaultError("Use the exact expected_revision from read or omit it for creation.");
+      }
+      return { kind: "write", path: asString(args, "path"), content: asString(args, "content"), expectedRevision };
+    }
     case "append":
       return { kind: "append", path: asString(args, "path"), text: asString(args, "text") };
     case "edit":
@@ -532,6 +556,7 @@ async function runTool(
       const truncated = offset - 1 + slice.length < lines.length;
       return [
         `${path} (${lines.length} lines)`,
+        ctx.writable ? `revision: ${await fileRevision(path, entry)}` : "",
         body,
         truncated ? `... ${lines.length - (offset - 1 + slice.length)} more line(s); read again with offset ${offset + slice.length}` : "",
       ]
@@ -602,6 +627,7 @@ async function runTool(
         .join("\n");
     }
 
+    case "write":
     case "append":
     case "edit":
     case "delete":
