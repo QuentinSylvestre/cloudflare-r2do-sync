@@ -22,19 +22,11 @@ the grants requirement and omit the old shared bearer.
 Test dynamic registration, refresh and reconnection with each actual client before
 production rollout. Static header clients need an OAuth-capable adapter.
 
-## Optional folder approvals
+## Sensitive folder discovery
 
-Configure sensitiveRoots in a private build with lowercase folder names.
-A matching path component is hidden at every depth. A request_access link
-expires after ten minutes. A link by itself grants nothing. Review the exact
-folder, connection and mode before entering the owner secret. Approval is
-connection-wide, including other chats. Reopen the link to revoke early.
-One approval per connection is active for at most thirty minutes. New approvals
-replace the previous approval. A new pending request invalidates the prior link
-for a pending request only. Grant revocation also invalidates folder access.
-
-Use exact vault-relative paths, including case. Supply folder to search or list.
-General searches and recent notes exclude sensitive folders. Scoped calls skip
-the shared index. Other sensitive roots nested inside the approved folder stay
-hidden. The approval database stores the requested folder path and expiry,
-without note contents. Expired rows are ignored and pruned on subsequent access.
+The private build supplies sensitive folder names. General search, list and
+recent calls omit matching components at every depth. Globs do not opt in.
+With individual OAuth grants, a direct path or a sensitive folder named in the folder field selects an
+uncached view. Nested sensitive folders require their own explicit path.
+Legacy shared-bearer clients retain the exclusion. Client instructions govern permission for these calls. Any authorized client
+can name a path. Sync and deployment exclusions still apply.

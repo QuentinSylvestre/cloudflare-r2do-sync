@@ -1,5 +1,4 @@
-import { decide, permitted, privatePath, type Decision, type Session } from "./access";
-import { registry } from "./grants";
+import { directScope, privatePath } from "./access";
 import { grants, type Action } from "./grants";
 /**
  * The agent's single stateful point.
@@ -44,9 +43,6 @@ export const WRITE_DEBOUNCE_MS = 2000;
 export const INSTRUCTIONS_NOTE = "AGENTS.md";
 
 export class AgentState extends DurableObject<AgentEnv> {
-  async decision(action:Decision) {
-    return decide(this.ctx.storage,action,Math.floor(Date.now()/1000));
-  }
   async grant(action: Action) {
     return grants(this.ctx.storage,action,Math.floor(Date.now()/1000));
   }
@@ -97,11 +93,9 @@ export class AgentState extends DurableObject<AgentEnv> {
   }
 
   /** Runs one tool call. Called over RPC from the Worker's MCP layer. */
-  async call(name: string, args: Record<string, unknown>,session?:Session): Promise<string> {
-    const target=name==="move"?args.from:name==="list"||name==="search"?args.folder:args.path;
-    if(session && typeof target==="string" && privatePath(target)){
-      return this.scopedCall(name,args,session,target);
-    }
+  async call(name: string, args: Record<string, unknown>): Promise<string> {
+    const allowed = directScope(name, args);
+    if (allowed && this.env.MCP_OWNER_TOKEN) return this.#direct(name, args, allowed);
     // Fence even a cold start: an admin drop can run while the key is derived.
     const cache = optionalIndex(() => {
       const index = this.#searchIndex();
@@ -118,36 +112,22 @@ export class AgentState extends DurableObject<AgentEnv> {
     return callTool(name, args, ctx);
   }
 
-  // One view per sensitive call. Never mix permissions, queued writes or search rows.
-  private async scopedCall(name:string,args:Record<string,unknown>,session:Session,target:string){
-    const db=await registry(this.env,session.origin);
-    const current=()=>db.decision({op:"current",access:session.access,id:session.id});
-    const permit=await current();
-    if(!permit || !("ticket" in permit) || !(target===permit.folder || permitted(target,permit.folder))) throw Error("Folder approval required");
-    const authorize=async()=>{
-      const latest=await current();
-      if(!latest || !("ticket" in latest) || latest.ticket!==permit.ticket) throw Error("Folder access expired or revoked");
-    };
-    const crypto=await VaultCrypto.fromText(this.env.VAULT_MASTER_KEY);
-    const client=(token:string)=>new SyncApi({baseUrl:this.env.SYNC_URL,token,http:fetchHttp});
-    const configDir=this.env.VAULT_CONFIG_DIR || ".obsidian";
-    const writable=permit.mode==="write" && !!this.env.SYNC_WRITE_TOKEN;
-    const view=new VaultView({
-      api:client(this.env.SYNC_TOKEN),crypto,configDir,
-      writeApi:writable?client(this.env.SYNC_WRITE_TOKEN!):null,
-      deny:this.env.AGENT_DENY,
-      restrict:path=>!permitted(path,permit.folder),
-      marks:new StoredVaultMarks(this.ctx.storage.sql,`${this.env.SYNC_URL} ${crypto.keyId}`)
+  async #direct(name: string, args: Record<string, unknown>, allowed: (path: string) => boolean) {
+    const crypto = await VaultCrypto.fromText(this.env.VAULT_MASTER_KEY);
+    const client = (token: string) => new SyncApi({ baseUrl: this.env.SYNC_URL, token, http: fetchHttp });
+    const configDir = this.env.VAULT_CONFIG_DIR || ".obsidian";
+    const view = new VaultView({
+      api: client(this.env.SYNC_TOKEN), crypto, configDir,
+      writeApi: this.env.SYNC_WRITE_TOKEN ? client(this.env.SYNC_WRITE_TOKEN) : null,
+      deny: this.env.AGENT_DENY,
+      restrict: path => !allowed(path),
+      marks: new StoredVaultMarks(this.ctx.storage.sql, `${this.env.SYNC_URL} ${crypto.keyId}`),
     });
-    const writer=new VaultWriter({view,configDir,device:this.env.AGENT_DEVICE??"agent",authorize});
-    const result=await callTool(name,args,{view,writable,tz:resolveZone(this.env.AGENT_TZ),
-      enqueue:async op=>{
-        if(!writable) throw Error("Read only");
-        await authorize();
-        return writer.seal([op])[0];
-      }});
-    await authorize();
-    return result;
+    const writer = new VaultWriter({ view, configDir, device: this.env.AGENT_DEVICE ?? "agent" });
+    return callTool(name, args, {
+      view, writable: view.writable, tz: resolveZone(this.env.AGENT_TZ),
+      enqueue: op => writer.seal([op])[0],
+    });
   }
 
   /** Drops the search index. It holds nothing that is not in R2, so this only costs a rebuild. */

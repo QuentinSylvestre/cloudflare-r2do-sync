@@ -226,6 +226,7 @@ export class VaultView {
    * credentials should not be editable from a phone. It is also a different question from
    * excluding a folder from sync, which would stop it reaching the owner's own devices.
    */
+  readonly #restricted: (path: string) => boolean;
   readonly #denied: (path: string) => boolean;
   /** The same list, case-folded; consulted by the write gate only. */
   readonly #deniedIgnoringCase: (path: string) => boolean;
@@ -265,7 +266,8 @@ export class VaultView {
     // nothing. The write path already normalises for the same reason.
     const globs = denyGlobs(opts.deny).map(nfc);
     const match = makeExcluder(globs);
-    this.#denied = (path) => !!opts.restrict?.(path) || match(nfc(path));
+    this.#restricted = opts.restrict ?? (() => false);
+    this.#denied = (path) => this.#restricted(path) || match(nfc(path));
     this.#deniedIgnoringCase = foldedExcluder(globs);
     this.#denyMark = globs.join("\u0000");
     this.#marks = opts.marks ?? null;
@@ -460,7 +462,7 @@ export class VaultView {
     let hidden = 0;
     for (const [path, entry] of Object.entries(all)) {
       if (inScope(path)) files[path] = entry;
-      else hidden++;
+      else if (!this.#restricted(path)) hidden++;
     }
 
     this.#cached = { head, policy: policy.fingerprint, inScope, excludedIgnoringCase, files, all, hidden };

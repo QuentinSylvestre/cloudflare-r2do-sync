@@ -53,7 +53,6 @@ const fail = (id: Id | null, code: number, message: string, status = 200): Respo
   json({ jsonrpc: "2.0", id, error: { code, message } }, status);
 
 export interface McpHandlers {
-  allowRequests?: boolean;
   /** Runs one tool and returns its text. Throwing is turned into a tool-level error. */
   call: (name: string, args: Record<string, unknown>) => Promise<string>;
   /** Whether this deployment advertises the write tools. */
@@ -214,12 +213,6 @@ export async function handleMcp(request: Request, handlers: McpHandlers): Promis
       case "tools/list": {
         const writable = await handlers.writable();
         const tools = TOOLS.filter((t) => writable || t.annotations.readOnlyHint).map(descriptorFor);
-        if(handlers.allowRequests) tools.push({
-          name:"request_access",title:"Request temporary folder access",
-          description:"Request an owner approval link for one sensitive folder. Read only by default. Never ask for the owner token in chat.",
-          inputSchema:{type:"object",required:["folder"],additionalProperties:false,properties:{folder:{type:"string"},mode:{type:"string",enum:["read","write"]}}},
-          annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:false}
-        });
         return ok(id, { tools });
       }
 
@@ -228,7 +221,7 @@ export async function handleMcp(request: Request, handlers: McpHandlers): Promis
         if (typeof name !== "string") {
           return fail(id, INVALID_PARAMS, "params.name must be a string");
         }
-        if (!(handlers.allowRequests && name==="request_access") && !TOOLS.some((t) => t.name === name)) {
+        if (!TOOLS.some((t) => t.name === name)) {
           return fail(id, INVALID_PARAMS, `Unknown tool: ${name}`);
         }
         const args = (params.arguments ?? {}) as Record<string, unknown>;
