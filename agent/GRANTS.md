@@ -9,7 +9,11 @@ without either new binding retain the legacy shared bearer behavior.
 Reconnect each OAuth client using dynamic registration and PKCE. Enter the owner
 secret only on the verified consent page. Check the callback host before approving.
 A grant permits all tools enabled on this deployment. Access tokens last 15 minutes.
-Refresh tokens rotate within a fixed 30-day grant. Reusing a spent refresh token
+New grants expire after 30 days of inactivity or 90 days from sign-in, whichever
+comes first. Authenticated MCP requests and successful refreshes (including
+background refreshes) restart the idle timer. Existing fixed grants retain their
+original expiry. The admin list shows the current effective expiry.
+Refresh tokens rotate on every successful refresh. Reusing a spent refresh token
 revokes that grant, including after a lost refresh response. Sign in again to recover.
 
 The owner can GET /admin/grants and DELETE /admin/grants?id=UUID using the owner
