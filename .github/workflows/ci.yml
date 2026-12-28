@@ -13,6 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 24
@@ -20,10 +22,17 @@ jobs:
           cache-dependency-path: |
             plugin/package-lock.json
             worker/package-lock.json
+            agent/package-lock.json
       - name: Install dependencies
         run: |
-          npm ci --prefix plugin
-          npm ci --prefix worker
+          npm ci --ignore-scripts --prefix plugin
+          npm ci --ignore-scripts --prefix worker
+          npm ci --ignore-scripts --prefix agent
+      - name: Test, typecheck and lint MCP agent
+        run: |
+          npm test --prefix agent
+          npm run typecheck --prefix agent
+          npm run lint --prefix agent
       - name: Test scripts
         run: node --test scripts/*.test.mjs
       # Lint runs here but deliberately NOT in release.yml: its baseline is zero, so a nonzero

@@ -1,8 +1,7 @@
 name: Release
 
 on:
-  push:
-    tags: ["*"]
+  workflow_dispatch:
 
 # Nothing by default. The job that runs dependency install scripts and both test suites holds a
 # read-only token and keeps no credential in the checkout; only the job that publishes holds
@@ -11,6 +10,8 @@ permissions: {}
 
 jobs:
   build:
+    # The fork never publishes release assets.
+    if: github.repository == 'pc418/cloudflare-r2do-sync'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -55,6 +56,7 @@ jobs:
           retention-days: 1
 
   publish:
+    if: github.repository == 'pc418/cloudflare-r2do-sync'
     needs: build
     runs-on: ubuntu-latest
     permissions:
