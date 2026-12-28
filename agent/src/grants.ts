@@ -10,7 +10,7 @@ export async function digest(s: string) {
 export function owner(env: AgentEnv) {
   const key = env.MCP_OWNER_TOKEN;
   return key === undefined ? (env.MCP_REQUIRE_GRANTS === undefined ? env.MCP_BEARER : "") :
-    (/^[a-zA-Z0-9]{40,128}$/.test(key) && key !== env.MCP_BEARER ? key : "");
+    (/^[!-~]{40,128}$/.test(key) && key !== env.MCP_BEARER ? key : "");
 }
 export async function registry(env: AgentEnv, origin: string) {
   return env.AGENT.getByName("oauth:"+await digest(JSON.stringify([origin,owner(env)])));

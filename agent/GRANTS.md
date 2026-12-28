@@ -1,6 +1,6 @@
 # Individual OAuth grants
 
-Use a new, private MCP_OWNER_TOKEN secret (40–128 random ASCII letters and digits)
+Use a new, private MCP_OWNER_TOKEN secret (40–128 random printable ASCII characters without spaces)
 and set MCP_REQUIRE_GRANTS to 1. Keep the owner secret in a password manager.
 Never reuse the old MCP_BEARER. Remove the legacy binding during cutover.
 With the required flag, missing owner credentials block access. Deployments

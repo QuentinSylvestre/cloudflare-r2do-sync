@@ -6,7 +6,7 @@ import {randomToken} from "../src/grants";
 const origin="https://agent.test";
 const callback="https://chatgpt.com/connector_platform_oauth_redirect";
 type Pair={access_token:string;refresh_token:string;expires_in:number};
-const keys={...env,MCP_REQUIRE_GRANTS:"1",MCP_OWNER_TOKEN:randomToken()};
+const keys={...env,MCP_REQUIRE_GRANTS:"1",MCP_OWNER_TOKEN:randomToken()+"!%+&="};
 const fetchAgent=(path:string,init:RequestInit)=>worker.fetch(new Request(origin+path,init),keys);
 const form=(path:string,data:Record<string,string>)=>fetchAgent(path,{method:"POST",body:new URLSearchParams(data)});
 const admin=(t:string,id?:string)=>fetchAgent("/admin/grants"+(id?"?id="+id:""),{method:id?"DELETE":"GET",headers:{authorization:"Bearer "+t}});
@@ -55,7 +55,7 @@ it("isolates clients, rotates credentials and revokes the replayed family",async
 });
 
 it("fails closed when the owner secret is missing, malformed or reused",async()=>{
-  for(const value of [undefined,"","short",keys.MCP_BEARER]){
+  for(const value of [undefined,"","short",randomToken()+" ",randomToken()+"\n",keys.MCP_BEARER]){
     const res=await worker.fetch(new Request(origin+"/mcp",{headers:{authorization:"Bearer "+keys.MCP_BEARER}}),{...keys,MCP_OWNER_TOKEN:value});
     expect(res.status).toBe(401);
   }
