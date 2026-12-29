@@ -1,7 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
   handleMcp,
-  MAX_INSTRUCTION_CHARS,
   MAX_REQUEST_BYTES,
   PREFERRED_VERSION,
   preamble,
@@ -24,7 +23,6 @@ const rpc = async (
     {
       call: handlers.call ?? (async () => "ok"),
       writable: handlers.writable ?? (async () => false),
-      instructions: handlers.instructions ?? (async () => ""),
       timezone: handlers.timezone ?? "UTC",
     }
   );
@@ -82,7 +80,6 @@ describe("transport", () => {
       const res = await handleMcp(new Request("https://agent.test/mcp", { method }), {
         call: async () => "",
         writable: async () => false,
-        instructions: async () => "",
         timezone: "UTC",
       });
       expect(res.status).toBe(405);
@@ -232,62 +229,21 @@ describe("tools/list", () => {
   });
 });
 
-describe("owner instructions from the vault", () => {
-  const initialize = async (handlers: Partial<McpHandlers>): Promise<string> => {
-    const res = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }, handlers);
-    const body = (await res.json()) as { result: { instructions: string } };
-    return body.result.instructions;
-  };
-
-  it("serves the static string alone when the vault has no AGENTS.md", async () => {
-    // Byte-identical to what every client got before this feature existed.
-    expect(await initialize({ instructions: async () => "" })).toBe(preamble("UTC"));
-  });
-
-  it("appends the note's body under a heading that says where it came from", async () => {
-    const text = await initialize({
-      instructions: async () => "Daily notes live in Daily/YYYY-MM-DD.md. Read Inbox.md first.",
+describe("vault guidance", () => {
+  it("initializes without reading or embedding any vault content", async () => {
+    let calls = 0;
+    const res = await rpc({jsonrpc:"2.0",id:1,method:"initialize",params:{}}, {
+      timezone:"America/Chicago",
+      call:async()=>{calls++;return "private note";}
     });
-    expect(text.startsWith(STATIC_INSTRUCTIONS)).toBe(true);
-    expect(text).toContain("## Owner instructions (AGENTS.md in this vault)");
-    expect(text).toContain("Daily notes live in Daily/YYYY-MM-DD.md");
-  });
-
-  // Claude Desktop drops instructions entirely, so this is not the only place the zone must
-  // be reachable — but it is the only place it can be *named*, since tool descriptions are
-  // built once at module load and cannot interpolate a binding.
-  it("names the vault's timezone, so a model composing a daily note knows what today is", async () => {
-    const text = await initialize({ instructions: async () => "", timezone: "America/Los_Angeles" });
-    expect(text).toContain("Vault timezone: America/Los_Angeles.");
-    expect(text.startsWith(STATIC_INSTRUCTIONS)).toBe(true);
-  });
-
-  it("treats a whitespace-only note as no instructions", async () => {
-    expect(await initialize({ instructions: async () => "   \n\n  " })).toBe(preamble("UTC"));
-  });
-
-  it("clamps a pathological note rather than flooding every context window", async () => {
-    const text = await initialize({
-      instructions: async () => "x".repeat(MAX_INSTRUCTION_CHARS + 500),
-    });
-    // The notice has to say what to DO, not just that a limit exists — the agent can edit
-    // AGENTS.md itself on a writable deployment, so "shorten it" is an action it can take.
-    expect(text).toContain("was cut here — shorten it");
-    expect(text.length).toBeLessThan(MAX_INSTRUCTION_CHARS + STATIC_INSTRUCTIONS.length + 300);
-    expect(text).not.toContain("x".repeat(MAX_INSTRUCTION_CHARS + 1));
-  });
-
-  it("still answers initialize when the vault cannot be read", async () => {
-    // Fail-soft is the contract here, and the opposite of every other rule in this agent. A
-    // missing preference is an inconvenience; a rejected initialize stops the connector
-    // attaching at all, and the next tool call surfaces the real error anyway. Pinned so
-    // nobody "fixes" it closed.
-    const res = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }, {
-      instructions: () => Promise.reject(new Error("vault unreachable")),
-    });
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { result: { instructions: string } };
-    expect(body.result.instructions).toBe(preamble("UTC"));
+    const {result}=await res.json<{result:{instructions:string}}>();
+    expect(calls).toBe(0);
+    expect(result.instructions).toBe(preamble("America/Chicago"));
+    expect(result.instructions.startsWith(STATIC_INSTRUCTIONS)).toBe(true);
+    expect(result.instructions).toContain("Vault timezone: America/Chicago.");
+    expect(result.instructions).toContain("On conflict reread");
+    expect(result.instructions).toContain("exact wording");
+    expect(result.instructions.length).toBeLessThan(1100);
   });
 });
 
@@ -330,7 +286,7 @@ describe("request bodies are bounded before they are parsed", () => {
     });
     const res = await handleMcp(
       new Request("https://agent.test/mcp", { method: "POST", body: stream, duplex: "half" } as RequestInit),
-      { call: async () => "ok", writable: async () => false, instructions: async () => "", timezone: "UTC" }
+      { call: async () => "ok", writable: async () => false, timezone: "UTC" }
     );
     expect(res.status).toBe(413);
   });
@@ -343,7 +299,7 @@ describe("request bodies are bounded before they are parsed", () => {
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
         headers: { "content-length": String(MAX_REQUEST_BYTES + 1) },
       }),
-      { call: async () => "ok", writable: async () => false, instructions: async () => "", timezone: "UTC" }
+      { call: async () => "ok", writable: async () => false, timezone: "UTC" }
     );
     expect(res.status).toBe(413);
   });

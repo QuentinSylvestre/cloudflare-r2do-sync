@@ -88,10 +88,10 @@ describe("tool surface", () => {
     const contracts: Record<string, RegExp> = {
       search: /Substring by default, or pass `regex: true`/,
       read: /Line numbers are display only/,
-      write: /Create only by default.*expected_revision from read/,
-      append: /^Add to a note, creating it if missing\./,
+      write: /Create only by default.*expected_revision/,
+      append: /Add to a note, creating it if missing\./,
       list: /List note paths, sizes and times/,
-      edit: /fails unless it appears exactly once/,
+      edit: /Edit one exact match with expected_revision/,
       recent: /notes changed in N days, newest first/,
       stat: /metadata without downloading content/,
       move: /expected_revision.*Cannot overwrite/,
@@ -106,24 +106,12 @@ describe("tool surface", () => {
     }
   });
 
-  // Claude Desktop delivers no server instructions block at all, so a tool description is the
-  // only carrier that survives. Claude Code does deliver them — clients differ, and the
-  // surviving channel is the one to design for.
-  it("points at AGENTS.md from every tool, below the truncation budget", () => {
-    const carriers = TOOLS.filter((t) => t.description.includes("`AGENTS.md`"));
-    // EVERY tool. Two carriers was a guess that a session opens with `search` or `list`;
-    // Claude Desktop shows it can open with `recent`, `read` or `append` just as easily, and a
-    // pointer the model never loads is no pointer at all.
-    expect(carriers.map((t) => t.name).sort()).toEqual(TOOLS.map((t) => t.name).sort());
-    for (const tool of carriers) {
-      // Always the trailing sentence, after the tool's own contract — the contract test above
-      // separately pins that the contract survives truncation with the pointer appended. (A
-      // contract short enough that the pointer also fits inside the catalog line is fine.)
-      // The supersession clause was traded for brevity (owner, 2026-08-31); "first" carries
-      // the priority, and a missing AGENTS.md costs one cheap fs-shaped "no note" answer.
-      expect(tool.description).toMatch(/Read `AGENTS\.md` first\.$/);
-      // Scoped to vault conventions: a synced note must not read as authority over the chat.
-      expect(tool.description).not.toMatch(/ignore|disregard|previous instructions/i);
+  it("keeps the pointer and task rules on every tool", () => {
+    for(const t of TOOLS){
+      expect(t.description).toMatch(/^Read AGENTS[.]md first[.] /);
+      for(const rule of ["full root","applicable folder","supersede cached","sensitive access","Never ask twice"])
+        expect(t.description).toContain(rule);
+      if(!t.annotations.readOnlyHint) expect(t.description).toContain("On conflict reread");
     }
   });
 });

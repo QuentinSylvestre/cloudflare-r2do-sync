@@ -1,3 +1,4 @@
+import { FIRST, PRIVACY, GUIDE, WRITE_GUIDE, POLICY_EDIT } from "./guidance";
 /**
  * The whole tool surface.
  *
@@ -81,67 +82,15 @@ const WRITES = (destructive: boolean): ToolAnnotations => ({
   openWorldHint: false,
 });
 
-/**
- * The fallback for a client that drops `initialize.instructions`.
- *
- * Claude Desktop does, measured 2026-08-31: no server instructions block reaches the model at
- * any point, and the conventions arrive only through tool descriptions. (Claude Code delivers
- * them fine — clients differ, so the surviving channel is the one to design for.)
- *
- * On **every** tool, not the two entry points it started on. That guess was wrong: a session
- * can open with `recent`, `read` or `append` just as easily as with `search`, and a pointer the
- * model never loads is no pointer. Eight copies is the price of the only channel that survives,
- * which is exactly why it is this short: the supersession clause was traded for brevity
- * (owner, 2026-08-31) — "first" carries the priority, and a vault with no `AGENTS.md` pays one
- * cheap filesystem-shaped "no note" answer for it.
- *
- * Never in the first 80 characters — that budget belongs to the tool's own contract. Static
- * text, because a vault-dependent descriptor would put a snapshot read inside `tools/list`.
- * The supersession clause exists because a client caches `initialize` while the note can be
- * rewritten mid-session, and it is scoped to *vault* conventions so a synced note never reads
- * as authority over the chat.
- */
-const AGENT_NOTE_POINTER =
-  " Read `AGENTS.md` first.";
+// Keep both the pointer and the operation visible in short client catalogs.
+const readGuide = GUIDE + PRIVACY;
+const writeGuide = readGuide + WRITE_GUIDE + POLICY_EDIT;
 
-const INSTRUCTION_POLICY =
-  " For AGENTS.md, a direct user request counts as approval. Otherwise show the wording and wait for approval." +
-  " Use write only for a new file. For changes use edit with one match and expected_revision." +
-  AGENT_NOTE_POINTER;
-
-/**
- * Ordered by how often a tool is reached for, and every contract inside 80 characters.
- *
- * **The order** is orientation first (`search`, `recent`, `read`, `list`, `stat`), then mutation by
- * blast radius (`append`, `edit`, `write`, `move`, `delete`). Frequency is not the criterion —
- * first-glance value is: `recent` answers "what has this person been working on", which is the
- * question that comes *before* knowing what to search for, while `delete`/`move`/`append` are
- * reached for only once the model already knows what it is doing.
- *
- * It is `tools/list` order, which some clients honour and the two we have measured (Claude
- * Code, Claude Desktop) both discard in favour of alphabetical. It costs nothing and is right
- * wherever it is read, so it stays — but **do not rely on it to put anything in front of a
- * model**. Under an alphabetical sort the only lever left is the description itself, which is
- * why `recent` leads with why you would reach for it rather than with what it returns.
- *
- * **The 80 characters is the real constraint.** A deferred-tools client lists each tool as one
- * truncated line and fetches the full description only if the model asks — Claude Desktop cuts
- * at roughly 80 characters, mid-word. Measured before this rule existed: with contracts sitting
- * in sentence two, a model planned a `write` over an existing note not knowing overwrites were
- * version-bound, did not know `edit` refuses an ambiguous match, and had no reason to prefer
- * `list`/`recent` because it could not see they download nothing. Moving them to sentence one
- * was not enough — `edit` still arrived as "…failing unless that string appear…", cut mid-word,
- * while a test that capped the *sentence* at 200 characters passed throughout. The test now
- * asserts the contract survives an 80-character truncation, which is what the model actually
- * receives.
- */
 export const TOOLS: ToolDescriptor[] = [
   {
     name: "search",
     title: "Search notes",
-    description:
-      "Substring by default, or pass `regex: true`. Case-insensitive." +
-      AGENT_NOTE_POINTER,
+    description: FIRST + "Substring by default, or pass `regex: true`. Case-insensitive." + readGuide,
     inputSchema: {
       type: "object",
       properties: {
@@ -166,9 +115,7 @@ export const TOOLS: ToolDescriptor[] = [
   {
     name: "recent",
     title: "Recently modified notes",
-    description:
-      "List notes changed in N days, newest first." +
-      AGENT_NOTE_POINTER,
+    description: FIRST + "List notes changed in N days, newest first." + readGuide,
     inputSchema: {
       type: "object",
       properties: {
@@ -182,9 +129,7 @@ export const TOOLS: ToolDescriptor[] = [
   {
     name: "read",
     title: "Read a note",
-    description:
-      "Line numbers are display only. Use the revision for write. Pass offset and limit for sections." +
-      AGENT_NOTE_POINTER,
+    description: FIRST + "Line numbers are display only. Use offset and limit for sections." + readGuide,
     inputSchema: {
       type: "object",
       properties: {
@@ -200,9 +145,7 @@ export const TOOLS: ToolDescriptor[] = [
   {
     name: "list",
     title: "List notes",
-    description:
-      "List note paths, sizes and times." +
-      AGENT_NOTE_POINTER,
+    description: FIRST + "List note paths, sizes and times." + readGuide,
     inputSchema: {
       type: "object",
       properties: {
@@ -229,9 +172,7 @@ export const TOOLS: ToolDescriptor[] = [
   {
     name: "stat",
     title: "Inspect file metadata",
-    description:
-      "Get file metadata without downloading content. Writable agents get a revision." +
-      AGENT_NOTE_POINTER,
+    description: FIRST + "Get file metadata without downloading content. Writable agents get a revision." + readGuide,
     inputSchema: {
       type: "object",
       properties: { path: str("Exact vault path of a note or attachment.") },
@@ -243,9 +184,7 @@ export const TOOLS: ToolDescriptor[] = [
   {
     name: "append",
     title: "Append to a note",
-    description:
-      "Add to a note, creating it if missing. Reuse operation_id on retry." +
-      INSTRUCTION_POLICY,
+    description: FIRST + "Add to a note, creating it if missing. Reuse operation_id on retry." + writeGuide,
     inputSchema: {
       type: "object",
       properties: {
@@ -262,9 +201,7 @@ export const TOOLS: ToolDescriptor[] = [
   {
     name: "edit",
     title: "Edit a note",
-    description:
-      "Edit with expected_revision; fails unless it appears exactly once. Include enough context to make the match unique, or pass replace_all." +
-      INSTRUCTION_POLICY,
+    description: FIRST + "Edit one exact match with expected_revision. Use replace_all only when intended." + writeGuide,
     inputSchema: {
       type: "object",
       properties: {
@@ -286,9 +223,7 @@ export const TOOLS: ToolDescriptor[] = [
   {
     name: "write",
     title: "Create or replace a note",
-    description:
-      "Create only by default. Replacing requires expected_revision from read." +
-      INSTRUCTION_POLICY,
+    description: FIRST + "Create only by default. Replace with expected_revision from read." + writeGuide,
     inputSchema: {
       type: "object",
       properties: {
@@ -304,9 +239,7 @@ export const TOOLS: ToolDescriptor[] = [
   {
     name: "move",
     title: "Move or rename a note",
-    description:
-      "Move requires expected_revision from read or stat. Cannot overwrite." +
-      INSTRUCTION_POLICY,
+    description: FIRST + "Move with expected_revision. Cannot overwrite." + writeGuide,
     inputSchema: {
       type: "object",
       properties: {
@@ -324,9 +257,7 @@ export const TOOLS: ToolDescriptor[] = [
   {
     name: "delete",
     title: "Delete a note",
-    description:
-      "Delete a file. Requires expected_revision from read or stat." +
-      INSTRUCTION_POLICY,
+    description: FIRST + "Delete a file. Requires expected_revision from read or stat." + writeGuide,
     inputSchema: {
       type: "object",
       properties: {

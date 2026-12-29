@@ -277,15 +277,12 @@ Put a note called **`AGENTS.md`** at your vault root:
 - When I say *log X*, append X under `## Log` in today's daily note.
 ```
 
-It is served when a conversation starts, so you can ask for things in fewer words. An ordinary
-note: edit it anywhere, history versions it, and a writable deployment can edit it itself — with
-new text taking effect in your *next* conversation, not the current one. It is advice to the
-model, never configuration: it cannot un-hide a path or change what a tool does, and an
-`AGENTS.md` your vault excludes is invisible.
-
-Some clients drop server instructions entirely. Every tool description points at `AGENTS.md` to
-cover that. If the assistant still seems not to know your conventions, ask it what its
-instructions for this vault say — an empty answer means that client dropped them.
+The connector sends a short reminder during initialization and on every tool.
+For each task, read the full root guide and applicable folder guides using
+the normal scoped read tool. Use pagination as needed. Current vault conventions
+take precedence over stale copies. The connector does not embed note content
+during initialization or verify that a client follows these instructions.
+See [grant and editing rules](agent/GRANTS.md).
 
 ### Redeploying, rotating, removing
 

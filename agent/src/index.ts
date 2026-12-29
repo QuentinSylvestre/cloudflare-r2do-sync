@@ -85,7 +85,6 @@ export default {
     return withCors(await handleMcp(request, {
       call: (name, args) => state.call(name, args),
       writable: () => state.writable(),
-      instructions: () => state.instructions(),
       timezone: resolveZone(env.AGENT_TZ),
     }));
   },
